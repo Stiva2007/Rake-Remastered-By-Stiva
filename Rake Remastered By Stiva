@@ -61,6 +61,7 @@ local DEFAULTS = {
     InfiniteStamina = false,
     NoJumpCooldown = false,
     InfiniteJump = false,
+    NoFallDamage = false,
     InfiniteNightvision = false,
     AutoCollectScrap = false,
     AutoCollectScrapDuration = 5,
@@ -1674,6 +1675,7 @@ do
     makeToggle(group.body, "InfiniteStamina", "Infinite Stamina", "The game's real stamina stays locked at 100.")
     makeToggle(group.body, "NoJumpCooldown", "No Jump Cooldown", "Removes the game's jump delay and jump stamina cost.")
     makeToggle(group.body, "InfiniteJump", "Infinite Jump", "Press jump again in mid-air to keep climbing.")
+    makeToggle(group.body, "NoFallDamage", "No Fall Damage", "Keeps the fall animation but blocks the damage request.")
 end
 
 ----------------------------------------------------------------
@@ -4003,12 +4005,10 @@ local antiTrap = {
     nextScan = 0,
     nextRelease = 0,
     neutralizing = false,
-    walkSpeed = 0,
     contactAt = 0,
     trappedSince = 0,
     guardUntil = 0,
     releaseUntil = 0,
-    healthGuardUntil = 0,
 }
 
 local function getConnectionsOf(signal)
@@ -4059,12 +4059,31 @@ local function trapEscapeWindow()
         return false
     end
     local age = os.clock() - antiTrap.trappedSince
-    return age >= 0.6 and age < 2.5
+    return age >= 0.6 and age < 6
 end
 
 -- The trap module only asks the server to release the player after its
--- escape bar reaches 100. If the server ignores our early release, finish
--- that bar for the player instead of leaving them stuck in the trap.
+-- escape bar reaches 100. Keep pressing the game's own struggle handler so
+-- the bar fills through the official path.
+function antiTrap.struggle()
+    local now = os.clock()
+    if now < (antiTrap.nextStruggle or 0) then
+        return true
+    end
+    antiTrap.nextStruggle = now + 0.06
+    local found = false
+    for _, connection in ipairs(getConnectionsOf(UserInputService.InputBegan)) do
+        local callback = connection.Function
+        if isTrapCallback(callback) then
+            found = true
+            pcall(callback, { KeyCode = Enum.KeyCode.Space }, false)
+        end
+    end
+    return found
+end
+
+-- Fallback: finish the escape bar directly if the struggle handler is not
+-- reachable.
 local function forceTrapEscape()
     for _, connection in ipairs(getConnectionsOf(RunService.Heartbeat)) do
         local callback = connection.Function
@@ -4109,7 +4128,6 @@ local function neutralizeTrap(humanoid, keepTrapState)
     local now = os.clock()
     antiTrap.guardUntil = math.max(antiTrap.guardUntil, now + 2)
     antiTrap.releaseUntil = math.max(antiTrap.releaseUntil, now + 1.5)
-    antiTrap.healthGuardUntil = math.max(antiTrap.healthGuardUntil, now + 2)
     pcall(function()
         if humanoid:GetAttribute("iTRPED") ~= false then
             humanoid:SetAttribute("iTRPED", false)
@@ -4152,14 +4170,13 @@ function antiTrap.restore()
     antiTrap.trappedSince = 0
     antiTrap.guardUntil = 0
     antiTrap.releaseUntil = 0
-    antiTrap.healthGuardUntil = 0
+    antiTrap.nextStruggle = 0
 end
 
 local function bindAntiTrap(character, humanoid)
     if antiTrap.character ~= character then
         antiTrap.restore()
         antiTrap.character = character
-        antiTrap.walkSpeed = humanoid.WalkSpeed > 0 and humanoid.WalkSpeed or 0
         antiTrap.nextScan = 0
         antiTrap.nextRelease = 0
     end
@@ -4257,7 +4274,6 @@ local function updateAntiTrap()
                 humanoid:SetAttribute("TrapRelease", false)
             end)
         end
-        antiTrap.walkSpeed = 0
         return
     end
 
@@ -4267,7 +4283,7 @@ local function updateAntiTrap()
     local trapped = humanoid:GetAttribute("iTRPED") == true
         or humanoid:GetAttribute("iTRPED3") == true
     local _, nearDistance = nearestTrap(root)
-    local nearTrap = nearDistance ~= nil and nearDistance <= 12
+    local nearTrap = nearDistance ~= nil and nearDistance <= 15
 
     if trapped then
         if antiTrap.trappedSince <= 0 then
@@ -4284,15 +4300,10 @@ local function updateAntiTrap()
     if trapped then
         antiTrap.guardUntil = math.max(antiTrap.guardUntil, now + 2)
         antiTrap.releaseUntil = math.max(antiTrap.releaseUntil, now + 1.5)
-        antiTrap.healthGuardUntil = math.max(antiTrap.healthGuardUntil, now + 2)
     elseif nearTrap then
         -- Shield the player before the server trap state arrives. This keeps
         -- the camera, movement and stamina stable while walking across a trap.
         antiTrap.guardUntil = math.max(antiTrap.guardUntil, now + 0.6)
-    end
-
-    if not trapped and humanoid.WalkSpeed > 0 then
-        antiTrap.walkSpeed = humanoid.WalkSpeed
     end
 
     -- Keep the shield up for a moment after the last contact so repeated
@@ -4330,7 +4341,9 @@ local function updateAntiTrap()
     end)
 
     if escapeWindow then
-        forceTrapEscape()
+        if not antiTrap.struggle() then
+            forceTrapEscape()
+        end
     end
 
     if shielded then
@@ -4345,21 +4358,11 @@ local function updateAntiTrap()
         local gameState = getStaminaStateRef and getStaminaStateRef()
         local vars = gameState and gameState.vars
         if type(vars) == "table" then
-            local maxStamina = gameState.CONFIG and gameState.CONFIG.MAX_STAMINA or 100
             pcall(function()
                 vars.rTrapped = false
                 vars.trapCamTurn = false
                 vars.trapCamPos = nil
-                if type(vars.stamina) == "number" then
-                    vars.stamina = maxStamina
-                end
             end)
-        end
-
-        -- Undo the trap movement lock. The server can zero WalkSpeed again
-        -- while the player is still standing on the trap.
-        if antiTrap.walkSpeed > 0 and humanoid.WalkSpeed < antiTrap.walkSpeed then
-            humanoid.WalkSpeed = antiTrap.walkSpeed
         end
 
         if trapped then
@@ -4381,14 +4384,6 @@ local function updateAntiTrap()
                 end)
             end
         end
-    end
-
-    -- A trap can hurt before its attribute replicates. Keep health stable for
-    -- the short contact window, then let normal damage work again.
-    if now < antiTrap.healthGuardUntil
-        and humanoid.Health > 0
-        and humanoid.Health < humanoid.MaxHealth then
-        humanoid.Health = humanoid.MaxHealth
     end
 
     -- Use the game's own escape event so the server releases the player.
@@ -4494,24 +4489,25 @@ local function isStaminaConsumer(callback)
 end
 
 local function disableStaminaConsumption(character)
-    if stamina.consumptionCharacter == character and next(stamina.consumptionConnections) ~= nil then
-        return
-    end
-    if stamina.consumptionCharacter == character and os.clock() < stamina.consumptionNextScan then
+    if stamina.consumptionCharacter ~= character then
+        for connection in pairs(stamina.consumptionConnections) do
+            setConnectionEnabled(connection, true)
+        end
+        stamina.consumptionConnections = {}
+        stamina.consumptionCharacter = character
+        stamina.consumptionNextScan = 0
+    elseif os.clock() < stamina.consumptionNextScan then
         return
     end
     stamina.consumptionNextScan = os.clock() + 1
 
-    for connection in pairs(stamina.consumptionConnections) do
-        setConnectionEnabled(connection, true)
-    end
-    stamina.consumptionConnections = {}
-    stamina.consumptionCharacter = character
-
+    -- Rescan every second so connections re-created by the game are caught
+    -- too, without re-enabling the ones we already disabled.
     local bindable = ReplicatedStorage:FindFirstChild("TKSMNA")
     if bindable and bindable:IsA("BindableEvent") then
         for _, connection in ipairs(getConnectionsOf(bindable.Event)) do
-            if isStaminaConsumer(connection.Function) then
+            if not stamina.consumptionConnections[connection]
+                and isStaminaConsumer(connection.Function) then
                 setConnectionEnabled(connection, false)
                 stamina.consumptionConnections[connection] = true
             end
@@ -4520,6 +4516,11 @@ local function disableStaminaConsumption(character)
 end
 
 local function restoreStaminaConsumption()
+    if next(stamina.consumptionConnections) == nil then
+        stamina.consumptionCharacter = nil
+        stamina.consumptionNextScan = 0
+        return
+    end
     for connection in pairs(stamina.consumptionConnections) do
         setConnectionEnabled(connection, true)
     end
@@ -4535,6 +4536,7 @@ local function updateStamina()
     end
 
     local character, root, humanoid = getRoot()
+    local maxStamina = 100
     if character and humanoid and root then
         if character ~= stamina.character then
             stamina.character = character
@@ -4543,7 +4545,8 @@ local function updateStamina()
         end
         local state = getStaminaState()
         if state then
-            state.vars.stamina = 100
+            maxStamina = tonumber(state.CONFIG and state.CONFIG.MAX_STAMINA) or 100
+            state.vars.stamina = maxStamina
         end
         disableStaminaConsumption(character)
     end
@@ -4555,8 +4558,9 @@ local function updateStamina()
         if bar and bar.Size.X.Scale < 0.999 then
             bar.Size = UDim2.new(1, 0, bar.Size.Y.Scale, bar.Size.Y.Offset)
         end
-        if text and text.Text ~= "100" then
-            text.Text = "100"
+        local label = tostring(math.floor(maxStamina))
+        if text and text.Text ~= label then
+            text.Text = label
         end
     end
 end
@@ -4766,9 +4770,33 @@ local function doInfiniteJump()
 end
 
 local function updateMovementCheats()
-    local _, root, humanoid = getRoot()
+    local character, root, humanoid = getRoot()
     if not (root and humanoid and humanoid.Health > 0) then
         return
+    end
+
+    -- No Fall Damage: the fall animation and effects stay untouched. The game
+    -- looks FD_Event up by name when reporting a fall, so while enabled we
+    -- rename the real remote and put a dummy with the same name in its place.
+    -- The report then goes nowhere and no damage is ever requested.
+    if CONFIG.NoFallDamage then
+        local current = ReplicatedStorage:FindFirstChild("FD_Event")
+        if current and current:IsA("RemoteEvent") and not current:GetAttribute("StivaDummy") then
+            current.Name = "FD_Event_Real"
+            local dummy = Instance.new("RemoteEvent")
+            dummy.Name = "FD_Event"
+            dummy:SetAttribute("StivaDummy", true)
+            dummy.Parent = ReplicatedStorage
+        end
+    else
+        local dummy = ReplicatedStorage:FindFirstChild("FD_Event")
+        if dummy and dummy:GetAttribute("StivaDummy") then
+            dummy:Destroy()
+        end
+        local real = ReplicatedStorage:FindFirstChild("FD_Event_Real")
+        if real then
+            real.Name = "FD_Event"
+        end
     end
 
     if CONFIG.NoJumpCooldown then
@@ -5563,6 +5591,14 @@ local function unload()
     antiTrap.character = nil
     restoreStaminaConsumption()
     restoreJumpConfig()
+    local fallDummy = ReplicatedStorage:FindFirstChild("FD_Event")
+    if fallDummy and fallDummy:GetAttribute("StivaDummy") then
+        fallDummy:Destroy()
+    end
+    local fallReal = ReplicatedStorage:FindFirstChild("FD_Event_Real")
+    if fallReal then
+        fallReal.Name = "FD_Event"
+    end
     restoreNightvisionConfig()
     for key in pairs(esp) do
         removeEntry(key)
