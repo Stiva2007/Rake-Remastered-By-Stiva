@@ -1,0 +1,5600 @@
+--[[ ============================================================
+     Rake Remastered By Stiva
+     Custom UI from scratch (no external UI libraries)
+
+     PLAYER
+       - EXPLOIT group: Infinite Stamina, No Jump Cooldown, Infinite Jump
+     VISUAL
+       - FULLBRIGHT group: Fullbright, No Fog
+       - ESP group: Player (health colors), Rake (target/sniff), Flare Gun, Trap, Scrap, Supplybox
+       - MAP group: Day/Night + time HUD, Power Station, Voltmeter HUD
+     EXPLOIT
+       - ITEM group: Stunstick Aura, Anti Trap, Infinite Nightvision
+       - COLLECT group: Auto Collect Scrap (adjustable 5/10/15/30s)
+     UI
+       - Press M to open / close
+       - Draggable header, collapsible groups, responsive scale
+       - Spawn notifications at bottom-left
+
+     Safety notes:
+       - no metatable hooks
+       - no server object edits
+       - local visuals + the game's own tool events only
+       - trap release is rate-limited
+       - anti trap uses local touch suppression + health guard, never teleports
+============================================================ ]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local Workspace = game:GetService("Workspace")
+local Lighting = game:GetService("Lighting")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local LP = Players.LocalPlayer
+local PG = LP:WaitForChild("PlayerGui")
+local genv = getgenv()
+
+if type(genv.StivaRakeAutoCollectThread) == "thread" then
+    pcall(task.cancel, genv.StivaRakeAutoCollectThread)
+    genv.StivaRakeAutoCollectThread = nil
+end
+
+if type(genv.StivaRakeUnload) == "function" then
+    pcall(genv.StivaRakeUnload)
+end
+
+-- Older builds drew a ring Part around the player. Remove it for good.
+local oldAuraPart = Workspace:FindFirstChild("StivaAura")
+if oldAuraPart then
+    oldAuraPart:Destroy()
+end
+
+local CONFIG = genv.StivaRakeConfig
+if type(CONFIG) ~= "table" then
+    CONFIG = {}
+    genv.StivaRakeConfig = CONFIG
+end
+
+local DEFAULTS = {
+    InfiniteStamina = false,
+    NoJumpCooldown = false,
+    InfiniteJump = false,
+    InfiniteNightvision = false,
+    AutoCollectScrap = false,
+    AutoCollectScrapDuration = 5,
+    Fullbright = false,
+    NoFog = false,
+    EspRake = false,
+    EspPlayer = false,
+    EspInventory = false,
+    EspFlareGun = false,
+    EspTrap = false,
+    EspScrap = false,
+    EspSupplybox = false,
+    StunstickAura = false,
+    StunstickAura_Auto = true,
+    AntiTrap = false,
+    InstantKillRake = false,
+    EspPlayer_HP = true,
+    EspPlayer_Distance = true,
+    EspPlayer_Inventory = true,
+    EspPlayer_Light = true,
+    EspRake_HP = true,
+    EspRake_Distance = true,
+    EspRake_Target = true,
+    EspRake_Light = true,
+    EspFlareGun_Distance = true,
+    EspFlareGun_Light = true,
+    EspTrap_Distance = true,
+    EspTrap_Light = true,
+    EspScrap_Distance = true,
+    EspScrap_Level = true,
+    EspScrap_Points = true,
+    EspScrap_Light = true,
+    EspSupplybox_Distance = true,
+    EspSupplybox_Tools = true,
+    EspSupplybox_Light = true,
+    PowerStation = false,
+    ShowVoltmeter = false,
+    DayNight = false,
+    DayNight_Show = false,
+    RakeTracker = false,
+    RakeTracker_Target = true,
+    RakeTracker_Speed = true,
+    RakeTracker_Alerts = true,
+    RakeTracker_Tracer = true,
+    RakeTracker_Blood = true,
+    RakeTracker_Enrage = true,
+}
+for key, value in pairs(DEFAULTS) do
+    if CONFIG[key] == nil then
+        CONFIG[key] = value
+    end
+end
+
+-- Auto collect is a one-shot action, never resume it from a previous session.
+CONFIG.AutoCollectScrap = false
+
+-- The loading feature stays disabled until the main script validates it
+-- (kept as a comment so the executor does not error)
+local C = {
+    bg = Color3.fromRGB(9, 9, 11),
+    bg2 = Color3.fromRGB(16, 16, 20),
+    panel = Color3.fromRGB(22, 22, 27),
+    panel2 = Color3.fromRGB(31, 31, 37),
+    stroke = Color3.fromRGB(255, 255, 255),
+    line = Color3.fromRGB(255, 255, 255),
+    accent = Color3.fromRGB(255, 255, 255),
+    accentDark = Color3.fromRGB(145, 145, 155),
+    off = Color3.fromRGB(52, 52, 62),
+    text = Color3.fromRGB(245, 245, 248),
+    subtext = Color3.fromRGB(150, 150, 160),
+    good = Color3.fromRGB(120, 230, 135),
+    bad = Color3.fromRGB(235, 110, 110),
+    gold = Color3.fromRGB(255, 210, 90),
+    blue = Color3.fromRGB(90, 170, 255),
+    orange = Color3.fromRGB(255, 170, 65),
+    rake = Color3.fromRGB(255, 60, 60),
+    player = Color3.fromRGB(120, 230, 135),
+    scrap = Color3.fromRGB(255, 220, 80),
+    mapTrap = Color3.fromRGB(255, 170, 65),
+    playerTrap = Color3.fromRGB(245, 245, 248),
+}
+
+local FONT_BOLD = Enum.Font.GothamBold
+local FONT_MED = Enum.Font.GothamMedium
+local FONT = Enum.Font.Gotham
+
+local function new(class, props, parent)
+    local inst = Instance.new(class)
+    if props then
+        for key, value in pairs(props) do
+            inst[key] = value
+        end
+    end
+    if parent then
+        inst.Parent = parent
+    end
+    return inst
+end
+
+local function corner(inst, radius)
+    return new("UICorner", { CornerRadius = UDim.new(0, radius) }, inst)
+end
+
+local function stroke(inst, color, transparency, thickness)
+    return new("UIStroke", {
+        Color = color or C.stroke,
+        Transparency = transparency or 0.4,
+        Thickness = thickness or 1,
+        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+    }, inst)
+end
+
+----------------------------------------------------------------
+-- GUI
+----------------------------------------------------------------
+
+local oldGui = PG:FindFirstChild("StivaRakeUI")
+if oldGui then
+    oldGui:Destroy()
+end
+oldGui = PG:FindFirstChild("StivaRakeHUD")
+if oldGui then
+    oldGui:Destroy()
+end
+
+local gui = new("ScreenGui", {
+    Name = "StivaRakeUI",
+    ResetOnSpawn = false,
+    IgnoreGuiInset = true,
+    DisplayOrder = 999,
+    ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, PG)
+
+pcall(function()
+    local protect = genv.protect_gui or protect_gui
+    if type(protect) == "function" then
+        protect(gui)
+    end
+end)
+
+----------------------------------------------------------------
+-- Top HUD (stays visible while the menu is minimized)
+----------------------------------------------------------------
+
+local function makeHudPanel(name, titleText)
+    local panel = { lastText = nil }
+    panel.frame = new("Frame", {
+        Name = name,
+        AnchorPoint = Vector2.new(0.5, 0),
+        Position = UDim2.new(0.5, 0, 0, 10),
+        Size = UDim2.fromOffset(240, 48),
+        BackgroundColor3 = C.bg,
+        BackgroundTransparency = 0.12,
+        BorderSizePixel = 0,
+        Visible = false,
+    }, gui)
+    corner(panel.frame, 0)
+    stroke(panel.frame, C.line, 0.55, 1)
+
+    panel.title = new("TextLabel", {
+        Name = "Title",
+        Text = titleText,
+        Font = FONT_BOLD,
+        TextSize = 10,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Position = UDim2.fromOffset(10, 5),
+        Size = UDim2.new(1, -20, 0, 12),
+    }, panel.frame)
+
+    panel.value = new("TextLabel", {
+        Name = "Value",
+        Text = "--",
+        Font = FONT_BOLD,
+        TextSize = 13,
+        TextColor3 = C.text,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Position = UDim2.fromOffset(10, 19),
+        Size = UDim2.new(1, -20, 0, 16),
+    }, panel.frame)
+
+    panel.barBack = new("Frame", {
+        Name = "BarBack",
+        Position = UDim2.fromOffset(10, 39),
+        Size = UDim2.new(1, -20, 0, 3),
+        BackgroundColor3 = C.off,
+        BorderSizePixel = 0,
+    }, panel.frame)
+    corner(panel.barBack, 0)
+
+    panel.bar = new("Frame", {
+        Name = "Bar",
+        Size = UDim2.fromScale(0, 1),
+        BackgroundColor3 = C.good,
+        BorderSizePixel = 0,
+    }, panel.barBack)
+    corner(panel.bar, 0)
+
+    return panel
+end
+
+local hud = {}
+hud.day = makeHudPanel("DayNight", "DAY / NIGHT")
+hud.volt = makeHudPanel("Voltmeter", "VOLTMETER")
+hud.volt.maxSeen = 0
+hud.volt.nextPower = 0
+hud.rake = makeHudPanel("RakeTracker", "RAKE TRACKER")
+
+hud.order = { hud.day, hud.volt, hud.rake }
+function hud.layout()
+    local y = 10
+    for _, panel in ipairs(hud.order) do
+        if panel.frame.Visible then
+            panel.frame.Position = UDim2.new(0.5, 0, 0, y)
+            y = y + 54
+        end
+    end
+end
+
+function hud.updateDay()
+    if not CONFIG.DayNight_Show then
+        if hud.day.frame.Visible then
+            hud.day.frame.Visible = false
+            hud.layout()
+        end
+        return
+    end
+    if not hud.day.frame.Visible then
+        hud.day.frame.Visible = true
+        hud.layout()
+    end
+
+    local night = ReplicatedStorage:FindFirstChild("Night")
+    local timer = ReplicatedStorage:FindFirstChild("Timer")
+    local turning = ReplicatedStorage:FindFirstChild("TurningToDay")
+    local isNight = night ~= nil and night:IsA("BoolValue") and night.Value == true
+    local isTurning = turning ~= nil and turning:IsA("BoolValue") and turning.Value == true
+
+    local state
+    if isTurning then
+        state = "TURNING"
+    elseif isNight then
+        state = "NIGHT"
+    else
+        state = "DAY"
+    end
+
+    local clock = 0
+    local okClock, clockValue = pcall(function()
+        return Lighting.ClockTime
+    end)
+    if okClock then
+        clock = tonumber(clockValue) or 0
+    else
+        local folderName = isNight and "NightProperties" or "DayProperties"
+        local folder = ReplicatedStorage:FindFirstChild(folderName)
+            or ReplicatedStorage:FindFirstChild(isNight and "DayProperties" or "NightProperties")
+        local clockValueObject = folder and folder:FindFirstChild("ClockTime")
+        if clockValueObject and clockValueObject:IsA("ValueBase") then
+            clock = tonumber(clockValueObject.Value) or 0
+        end
+    end
+    local parts = {
+        state,
+        string.format("%02d:%02d", math.floor(clock) % 24, math.floor((clock % 1) * 60)),
+    }
+    local seconds = nil
+    if timer and timer:IsA("ValueBase") then
+        seconds = tonumber(timer.Value)
+    end
+    if seconds then
+        table.insert(parts, string.format("%d:%02d", math.floor(seconds / 60), math.floor(seconds % 60)))
+    end
+
+    local text = table.concat(parts, "  •  ")
+    if text ~= hud.day.lastText then
+        hud.day.lastText = text
+        hud.day.value.Text = text
+        hud.day.value.TextColor3 = isNight and C.blue or C.gold
+    end
+
+    local ratio = math.clamp(clock / 24, 0, 1)
+    hud.day.bar.Size = UDim2.fromScale(ratio, 1)
+    hud.day.bar.BackgroundColor3 = isNight and C.blue or C.gold
+end
+
+function hud.updateVolt()
+    if not CONFIG.ShowVoltmeter then
+        if hud.volt.frame.Visible then
+            hud.volt.frame.Visible = false
+            hud.layout()
+        end
+        return
+    end
+    if not hud.volt.frame.Visible then
+        hud.volt.frame.Visible = true
+        hud.layout()
+    end
+
+    local stationPower = ReplicatedStorage:FindFirstChild("StationPower")
+    local powerValues = ReplicatedStorage:FindFirstChild("PowerValues")
+    local powerLevel = powerValues and powerValues:FindFirstChild("PowerLevel")
+    local ppms = powerValues and powerValues:FindFirstChild("PPMS")
+
+    local level = nil
+    if powerLevel and powerLevel:IsA("ValueBase") then
+        level = tonumber(powerLevel.Value)
+    end
+    if level and level > hud.volt.maxSeen then
+        hud.volt.maxSeen = level
+    end
+    local maxLevel = math.max(100, hud.volt.maxSeen or 0)
+    if powerLevel then
+        local ok, maxValue = pcall(function()
+            return powerLevel.MaxValue
+        end)
+        if ok and type(maxValue) == "number" and maxValue > maxLevel then
+            maxLevel = maxValue
+        end
+    end
+    local stationOn = stationPower ~= nil and stationPower:IsA("BoolValue") and stationPower.Value == true
+    local rate = nil
+    if ppms and ppms:IsA("ValueBase") then
+        rate = tonumber(ppms.Value)
+    end
+
+    local parts = {}
+    if level then
+        table.insert(parts, "POWER " .. tostring(math.floor(level)) .. "/" .. tostring(math.floor(maxLevel)))
+    else
+        table.insert(parts, "POWER --")
+    end
+    table.insert(parts, stationOn and "ON" or "OFF")
+    if rate then
+        table.insert(parts, string.format("PPMS %.2f", rate))
+    end
+    local text = table.concat(parts, "  •  ")
+    if text ~= hud.volt.lastText then
+        hud.volt.lastText = text
+        hud.volt.value.Text = text
+        hud.volt.value.TextColor3 = stationOn and C.text or C.bad
+    end
+
+    local ratio = 0
+    if level then
+        ratio = math.clamp(level / maxLevel, 0, 1)
+    end
+    hud.volt.bar.Size = UDim2.fromScale(ratio, 1)
+    hud.volt.bar.BackgroundColor3 = ratio > 0.5 and C.good or (ratio > 0.2 and C.gold or C.bad)
+end
+
+function hud.updatePower()
+    if not CONFIG.PowerStation then
+        return
+    end
+    local now = os.clock()
+    if now < hud.volt.nextPower then
+        return
+    end
+    hud.volt.nextPower = now + 0.25
+    local stationPower = ReplicatedStorage:FindFirstChild("StationPower")
+    if stationPower and stationPower:IsA("BoolValue") and not stationPower.Value then
+        pcall(function()
+            stationPower.Value = true
+        end)
+    end
+    local powerValues = ReplicatedStorage:FindFirstChild("PowerValues")
+    local powerLevel = powerValues and powerValues:FindFirstChild("PowerLevel")
+    if powerLevel and powerLevel:IsA("ValueBase") then
+        local value = tonumber(powerLevel.Value) or 0
+        if value > (hud.volt.maxSeen or 0) then
+            hud.volt.maxSeen = value
+        end
+        local target = hud.volt.maxSeen or 0
+        local ok, maxValue = pcall(function()
+            return powerLevel.MaxValue
+        end)
+        if ok and type(maxValue) == "number" and maxValue > target then
+            target = maxValue
+            hud.volt.maxSeen = maxValue
+        end
+        if value < target then
+            pcall(function()
+                powerLevel.Value = target
+            end)
+        end
+    end
+end
+
+local BASE_W, BASE_H = 600, 440
+local uiOpen = false
+local baseScale = 1
+local uiConnections = {}
+local closeSerial = 0
+
+local function track(connection)
+    if connection then
+        table.insert(uiConnections, connection)
+    end
+    return connection
+end
+
+local isPC = UserInputService.MouseEnabled and UserInputService.KeyboardEnabled
+
+local function applyCursor(unlocked)
+    if not isPC then
+        return
+    end
+    pcall(function()
+        UserInputService.MouseIconEnabled = unlocked
+        UserInputService.MouseBehavior = unlocked
+            and Enum.MouseBehavior.Default
+            or Enum.MouseBehavior.LockCenter
+    end)
+end
+
+local main = new("Frame", {
+    Name = "Main",
+    Size = UDim2.fromOffset(BASE_W, BASE_H),
+    Position = UDim2.fromScale(0.5, 0.5),
+    AnchorPoint = Vector2.new(0.5, 0.5),
+    BackgroundColor3 = C.bg,
+    BorderSizePixel = 0,
+    Visible = false,
+}, gui)
+
+corner(main, 0)
+stroke(main, C.line, 1, 1.5)
+
+local bgGradient = new("UIGradient", {
+    Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, C.bg2),
+        ColorSequenceKeypoint.new(1, C.bg),
+    }),
+    Rotation = 90,
+}, main)
+
+local uiScale = new("UIScale", {
+    Scale = 1,
+}, main)
+
+new("Frame", {
+    Size = UDim2.new(1, 0, 0, 2),
+    BackgroundColor3 = C.text,
+    BackgroundTransparency = 0.78,
+    BorderSizePixel = 0,
+}, main)
+
+----------------------------------------------------------------
+-- Header
+----------------------------------------------------------------
+
+local header = new("Frame", {
+    Name = "Header",
+    Size = UDim2.new(1, 0, 0, 58),
+    BackgroundColor3 = C.panel,
+    BackgroundTransparency = 0.18,
+    BorderSizePixel = 0,
+}, main)
+corner(header, 0)
+
+new("Frame", {
+    Size = UDim2.new(1, 0, 0, 1),
+    Position = UDim2.new(0, 0, 1, -1),
+    BackgroundColor3 = C.line,
+    BackgroundTransparency = 0.84,
+    BorderSizePixel = 0,
+}, header)
+
+local logo = new("Frame", {
+    Size = UDim2.fromOffset(32, 32),
+    Position = UDim2.fromOffset(14, 13),
+    BackgroundColor3 = C.panel2,
+    BorderSizePixel = 0,
+}, header)
+corner(logo, 0)
+stroke(logo, C.line, 1, 1.2)
+
+new("TextLabel", {
+    Text = "R",
+    Font = FONT_BOLD,
+    TextSize = 15,
+    TextColor3 = C.text,
+    BackgroundTransparency = 1,
+    Size = UDim2.fromScale(1, 1),
+}, logo)
+
+new("TextLabel", {
+    Text = "RAKE REMASTERED",
+    Font = FONT_BOLD,
+    TextSize = 16,
+    TextColor3 = C.text,
+    BackgroundTransparency = 1,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Position = UDim2.fromOffset(56, 8),
+    Size = UDim2.new(0, 250, 0, 19),
+}, header)
+
+new("TextLabel", {
+    Text = "BY STIVA  •  V2.0",
+    Font = FONT_MED,
+    TextSize = 9,
+    TextColor3 = C.accentDark,
+    BackgroundTransparency = 1,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Position = UDim2.fromOffset(57, 29),
+    Size = UDim2.new(0, 200, 0, 14),
+}, header)
+
+local statusPill = new("Frame", {
+    Size = UDim2.fromOffset(64, 22),
+    Position = UDim2.new(1, -162, 0, 18),
+    BackgroundColor3 = C.panel2,
+    BackgroundTransparency = 0.12,
+    BorderSizePixel = 0,
+}, header)
+corner(statusPill, 0)
+stroke(statusPill, C.line, 0.86, 1)
+
+local statusDot = new("Frame", {
+    Size = UDim2.fromOffset(6, 6),
+    Position = UDim2.fromOffset(10, 8),
+    BackgroundColor3 = C.good,
+    BorderSizePixel = 0,
+}, statusPill)
+corner(statusDot, 0)
+
+new("TextLabel", {
+    Text = "READY",
+    Font = FONT_BOLD,
+    TextSize = 8,
+    TextColor3 = C.good,
+    BackgroundTransparency = 1,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Position = UDim2.fromOffset(21, 2),
+    Size = UDim2.new(0, 38, 0, 18),
+}, statusPill)
+
+local keyCap = new("Frame", {
+    Size = UDim2.fromOffset(26, 24),
+    Position = UDim2.new(1, -92, 0, 17),
+    BackgroundColor3 = C.panel2,
+    BackgroundTransparency = 0.15,
+    BorderSizePixel = 0,
+}, header)
+corner(keyCap, 0)
+stroke(keyCap, C.line, 0.8, 1)
+
+new("TextLabel", {
+    Text = "M",
+    Font = FONT_BOLD,
+    TextSize = 10,
+    TextColor3 = C.subtext,
+    BackgroundTransparency = 1,
+    Size = UDim2.fromScale(1, 1),
+}, keyCap)
+
+local closeButton = new("TextButton", {
+    Text = "x",
+    Font = FONT_BOLD,
+    TextSize = 14,
+    TextColor3 = C.subtext,
+    BackgroundColor3 = C.panel2,
+    BackgroundTransparency = 0.15,
+    AutoButtonColor = false,
+    BorderSizePixel = 0,
+    Position = UDim2.new(1, -58, 0, 16),
+    Size = UDim2.fromOffset(28, 26),
+    ZIndex = 6,
+}, header)
+corner(closeButton, 0)
+stroke(closeButton, C.line, 0.88, 1)
+
+closeButton.MouseEnter:Connect(function()
+    TweenService:Create(closeButton, TweenInfo.new(0.12), {
+        BackgroundColor3 = C.bad,
+        TextColor3 = C.text,
+    }):Play()
+end)
+
+closeButton.MouseLeave:Connect(function()
+    TweenService:Create(closeButton, TweenInfo.new(0.12), {
+        BackgroundColor3 = C.panel2,
+        TextColor3 = C.subtext,
+    }):Play()
+end)
+
+----------------------------------------------------------------
+-- Tabs and pages
+----------------------------------------------------------------
+
+local currentTab = "Player"
+local tabBar = new("Frame", {
+    Name = "Tabs",
+    Position = UDim2.fromOffset(12, 68),
+    Size = UDim2.new(1, -24, 0, 36),
+    BackgroundColor3 = C.panel2,
+    BackgroundTransparency = 0.12,
+    BorderSizePixel = 0,
+}, main)
+corner(tabBar, 0)
+stroke(tabBar, C.line, 0.9, 1)
+
+new("UIPadding", {
+    PaddingLeft = UDim.new(0, 4),
+    PaddingRight = UDim.new(0, 4),
+}, tabBar)
+
+new("UIListLayout", {
+    FillDirection = Enum.FillDirection.Horizontal,
+    HorizontalAlignment = Enum.HorizontalAlignment.Center,
+    VerticalAlignment = Enum.VerticalAlignment.Center,
+    Padding = UDim.new(0, 4),
+    SortOrder = Enum.SortOrder.LayoutOrder,
+}, tabBar)
+
+local content = new("Frame", {
+    Name = "Content",
+    Position = UDim2.fromOffset(12, 116),
+    Size = UDim2.new(1, -24, 1, -158),
+    BackgroundTransparency = 1,
+    ClipsDescendants = true,
+}, main)
+
+local pages = {}
+local tabButtons = {}
+
+local function makePage(name)
+    local page = new("ScrollingFrame", {
+        Name = name,
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ScrollBarThickness = 3,
+        ScrollBarImageColor3 = C.text,
+        ScrollBarImageTransparency = 0.55,
+        ScrollingDirection = Enum.ScrollingDirection.Y,
+        CanvasSize = UDim2.new(0, 0, 0, 0),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        ClipsDescendants = true,
+        Visible = name == currentTab,
+    }, content)
+    new("UIPadding", {
+        PaddingTop = UDim.new(0, 2),
+        PaddingBottom = UDim.new(0, 12),
+        PaddingRight = UDim.new(0, 10),
+    }, page)
+    new("UIListLayout", {
+        Padding = UDim.new(0, 7),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    }, page)
+    pages[name] = page
+    return page
+end
+
+local pagePlayer = makePage("Player")
+local pageVisual = makePage("Visual")
+local pageExploit = makePage("Exploit")
+
+local function selectTab(name, animate)
+    if not pages[name] then
+        return
+    end
+    currentTab = name
+    for tabName, tabButton in pairs(tabButtons) do
+        local active = tabName == name
+        TweenService:Create(tabButton, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            BackgroundColor3 = active and C.accent or C.panel2,
+            BackgroundTransparency = active and 0 or 1,
+            TextColor3 = active and C.bg or C.subtext,
+        }):Play()
+    end
+    for pageName, page in pairs(pages) do
+        if pageName == name then
+            page.Visible = true
+            page.CanvasPosition = Vector2.new(0, 0)
+            if animate then
+                page.Position = UDim2.new(0, 0, 0, 8)
+                TweenService:Create(page, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                    Position = UDim2.new(0, 0, 0, 0),
+                }):Play()
+            else
+                page.Position = UDim2.new(0, 0, 0, 0)
+            end
+        else
+            page.Visible = false
+        end
+    end
+end
+
+local function makeTab(name, order)
+    local button = new("TextButton", {
+        Name = name,
+        Text = name:upper(),
+        Font = FONT_BOLD,
+        TextSize = 10,
+        TextColor3 = name == currentTab and C.bg or C.subtext,
+        BackgroundColor3 = name == currentTab and C.accent or C.panel2,
+        BackgroundTransparency = name == currentTab and 0 or 1,
+        AutoButtonColor = false,
+        BorderSizePixel = 0,
+        Size = UDim2.new(1 / 3, -4, 1, -8),
+        LayoutOrder = order,
+        ZIndex = 3,
+    }, tabBar)
+    corner(button, 0)
+    tabButtons[name] = button
+
+    button.MouseEnter:Connect(function()
+        if currentTab ~= name then
+            TweenService:Create(button, TweenInfo.new(0.1), {
+                BackgroundColor3 = C.panel2,
+                BackgroundTransparency = 0.3,
+                TextColor3 = C.text,
+            }):Play()
+        end
+    end)
+
+    button.MouseLeave:Connect(function()
+        if currentTab ~= name then
+            TweenService:Create(button, TweenInfo.new(0.1), {
+                BackgroundTransparency = 1,
+                TextColor3 = C.subtext,
+            }):Play()
+        end
+    end)
+
+    button.MouseButton1Click:Connect(function()
+        selectTab(name, true)
+    end)
+    return button
+end
+
+makeTab("Player", 1)
+makeTab("Visual", 2)
+makeTab("Exploit", 3)
+
+----------------------------------------------------------------
+-- Toggle helpers
+----------------------------------------------------------------
+
+local refreshAll
+local toggleRenderers = {}
+
+local function refreshToggle(key)
+    local render = toggleRenderers[key]
+    if render then
+        render(CONFIG[key])
+    end
+end
+
+local layoutOrder = 0
+
+local function nextOrder()
+    layoutOrder = layoutOrder + 1
+    return layoutOrder
+end
+
+local function makeSwitch(parent, initial, small)
+    local width = small and 34 or 40
+    local height = small and 18 or 20
+    local knobSize = height - 6
+
+    local track = new("Frame", {
+        Size = UDim2.fromOffset(width, height),
+        BackgroundColor3 = initial and C.accent or C.off,
+        BorderSizePixel = 0,
+    }, parent)
+    corner(track, height / 2)
+
+    local knob = new("Frame", {
+        Size = UDim2.fromOffset(knobSize, knobSize),
+        Position = initial
+            and UDim2.fromOffset(width - knobSize - 3, 3)
+            or UDim2.fromOffset(3, 3),
+        BackgroundColor3 = initial and C.bg or C.accentDark,
+        BorderSizePixel = 0,
+    }, track)
+    corner(knob, knobSize / 2)
+
+    local function render(value)
+        TweenService:Create(track, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            BackgroundColor3 = value and C.accent or C.off,
+        }):Play()
+        TweenService:Create(knob, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            Position = value
+                and UDim2.fromOffset(width - knobSize - 3, 3)
+                or UDim2.fromOffset(3, 3),
+            BackgroundColor3 = value and C.bg or C.accentDark,
+        }):Play()
+    end
+
+    return track, knob, render
+end
+
+local function makeToggle(page, key, title, description)
+    local row = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 48),
+        BackgroundColor3 = C.panel,
+        BorderSizePixel = 0,
+        LayoutOrder = nextOrder(),
+    }, page)
+    corner(row, 0)
+    stroke(row, C.line, 0.88, 1)
+
+    new("Frame", {
+        Size = UDim2.fromOffset(2, 26),
+        Position = UDim2.fromOffset(0, 11),
+        BackgroundColor3 = C.accent,
+        BackgroundTransparency = 0.45,
+        BorderSizePixel = 0,
+    }, row)
+
+    new("TextLabel", {
+        Text = title,
+        Font = FONT_BOLD,
+        TextSize = 12,
+        TextColor3 = C.text,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Position = UDim2.fromOffset(14, 5),
+        Size = UDim2.new(1, -78, 0, 18),
+        ZIndex = 2,
+    }, row)
+
+    new("TextLabel", {
+        Text = description,
+        Font = FONT,
+        TextSize = 9,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        Position = UDim2.fromOffset(14, 24),
+        Size = UDim2.new(1, -78, 0, 16),
+        ZIndex = 2,
+    }, row)
+
+    local switchButton = new("TextButton", {
+        Text = "",
+        BackgroundTransparency = 1,
+        AutoButtonColor = false,
+        Position = UDim2.new(1, -62, 0, 9),
+        Size = UDim2.fromOffset(52, 30),
+        ZIndex = 7,
+    }, row)
+
+    local switchTrack, switchKnob, renderSwitch = makeSwitch(switchButton, CONFIG[key])
+    switchTrack.Position = UDim2.fromOffset(6, 5)
+    switchTrack.ZIndex = 2
+    renderSwitch(CONFIG[key])
+    toggleRenderers[key] = renderSwitch
+
+    local click = new("TextButton", {
+        Text = "",
+        BackgroundTransparency = 1,
+        AutoButtonColor = false,
+        Size = UDim2.fromScale(1, 1),
+        ZIndex = 4,
+    }, row)
+
+    local function toggle()
+        CONFIG[key] = not CONFIG[key]
+        renderSwitch(CONFIG[key])
+        if refreshAll then
+            refreshAll()
+        end
+    end
+
+    switchButton.MouseButton1Click:Connect(toggle)
+    click.MouseButton1Click:Connect(toggle)
+
+    switchButton.MouseEnter:Connect(function()
+        TweenService:Create(row, TweenInfo.new(0.12), {BackgroundColor3 = C.panel2}):Play()
+    end)
+    switchButton.MouseLeave:Connect(function()
+        TweenService:Create(row, TweenInfo.new(0.12), {BackgroundColor3 = C.panel}):Play()
+    end)
+    click.MouseEnter:Connect(function()
+        TweenService:Create(row, TweenInfo.new(0.12), {BackgroundColor3 = C.panel2}):Play()
+    end)
+    click.MouseLeave:Connect(function()
+        TweenService:Create(row, TweenInfo.new(0.12), {BackgroundColor3 = C.panel}):Play()
+    end)
+
+    return row
+end
+
+local function makeCollapsibleGroup(page, title, description)
+    local headerHeight = 52
+    local card = new("Frame", {
+        Name = "Group_" .. title,
+        Size = UDim2.new(1, 0, 0, headerHeight),
+        BackgroundColor3 = C.panel,
+        BorderSizePixel = 0,
+        ClipsDescendants = false,
+        LayoutOrder = nextOrder(),
+    }, page)
+    corner(card, 0)
+    stroke(card, C.line, 0.8, 1.1)
+
+    new("Frame", {
+        Size = UDim2.fromOffset(2, 30),
+        Position = UDim2.fromOffset(0, 11),
+        BackgroundColor3 = C.accent,
+        BackgroundTransparency = 0.3,
+        BorderSizePixel = 0,
+    }, card)
+
+    new("TextLabel", {
+        Text = title,
+        Font = FONT_BOLD,
+        TextSize = 12,
+        TextColor3 = C.text,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Position = UDim2.fromOffset(14, 7),
+        Size = UDim2.new(1, -88, 0, 18),
+        ZIndex = 2,
+    }, card)
+
+    new("TextLabel", {
+        Text = description,
+        Font = FONT,
+        TextSize = 9,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        Position = UDim2.fromOffset(14, 27),
+        Size = UDim2.new(1, -88, 0, 16),
+        ZIndex = 2,
+    }, card)
+
+    local chevron = new("TextLabel", {
+        Text = ">",
+        Font = FONT_BOLD,
+        TextSize = 15,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Center,
+        TextYAlignment = Enum.TextYAlignment.Center,
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(1, -30, 0, headerHeight / 2),
+        Size = UDim2.fromOffset(22, 22),
+        Rotation = 0,
+        ZIndex = 3,
+    }, card)
+
+    local click = new("TextButton", {
+        Text = "",
+        BackgroundTransparency = 1,
+        AutoButtonColor = false,
+        Size = UDim2.fromScale(1, 1),
+        ZIndex = 5,
+    }, card)
+
+    local body = new("Frame", {
+        Name = "Body",
+        Size = UDim2.new(1, 0, 0, 0),
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        Visible = false,
+        AutomaticSize = Enum.AutomaticSize.None,
+        LayoutOrder = nextOrder(),
+    }, page)
+    new("UIPadding", {
+        PaddingTop = UDim.new(0, 1),
+        PaddingBottom = UDim.new(0, 1),
+        PaddingLeft = UDim.new(0, 6),
+        PaddingRight = UDim.new(0, 2),
+    }, body)
+    new("UIListLayout", {
+        Padding = UDim.new(0, 7),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    }, body)
+
+    local expanded = false
+    local function setExpanded(value)
+        expanded = value
+        if value then
+            body.Visible = true
+            body.Size = UDim2.new(1, 0, 0, 0)
+            body.AutomaticSize = Enum.AutomaticSize.Y
+        else
+            body.Visible = false
+            body.AutomaticSize = Enum.AutomaticSize.None
+            body.Size = UDim2.new(1, 0, 0, 0)
+        end
+        TweenService:Create(chevron, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            Rotation = value and 90 or 0,
+            TextColor3 = value and C.text or C.subtext,
+        }):Play()
+        TweenService:Create(card, TweenInfo.new(0.15), {
+            BackgroundColor3 = C.panel,
+        }):Play()
+    end
+
+    click.MouseEnter:Connect(function()
+        TweenService:Create(card, TweenInfo.new(0.12), {BackgroundColor3 = C.panel2}):Play()
+    end)
+    click.MouseLeave:Connect(function()
+        TweenService:Create(card, TweenInfo.new(0.12), {BackgroundColor3 = C.panel}):Play()
+    end)
+    click.MouseButton1Click:Connect(function()
+        setExpanded(not expanded)
+    end)
+
+    return {
+        card = card,
+        body = body,
+        setExpanded = setExpanded,
+        isExpanded = function()
+            return expanded
+        end,
+    }
+end
+
+local function makeSection(page, title)
+    local row = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 24),
+        BackgroundTransparency = 1,
+        LayoutOrder = nextOrder(),
+    }, page)
+
+    new("TextLabel", {
+        Text = title,
+        Font = FONT_BOLD,
+        TextSize = 10,
+        TextColor3 = C.text,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Size = UDim2.fromOffset(44, 24),
+    }, row)
+
+    new("Frame", {
+        Size = UDim2.new(1, -52, 0, 1),
+        Position = UDim2.fromOffset(54, 11),
+        BackgroundColor3 = C.line,
+        BackgroundTransparency = 0.82,
+        BorderSizePixel = 0,
+    }, row)
+
+    return row
+end
+
+local function makeMarqueeHeader(page, title)
+    local row = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 46),
+        BackgroundTransparency = 1,
+        LayoutOrder = nextOrder(),
+    }, page)
+
+    new("Frame", {
+        Size = UDim2.new(1, 0, 0, 1),
+        Position = UDim2.fromOffset(0, 5),
+        BackgroundColor3 = C.line,
+        BackgroundTransparency = 0.78,
+        BorderSizePixel = 0,
+    }, row)
+
+    new("TextLabel", {
+        Text = title,
+        Font = FONT_BOLD,
+        TextSize = 12,
+        TextColor3 = C.text,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Center,
+        Position = UDim2.fromOffset(0, 13),
+        Size = UDim2.new(1, 0, 0, 18),
+    }, row)
+
+    new("Frame", {
+        Size = UDim2.new(1, 0, 0, 1),
+        Position = UDim2.fromOffset(0, 34),
+        BackgroundColor3 = C.line,
+        BackgroundTransparency = 0.78,
+        BorderSizePixel = 0,
+    }, row)
+
+    return row
+end
+
+local function makeInfoCard(page, title, body, color)
+    local card = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 62),
+        BackgroundColor3 = C.panel,
+        BackgroundTransparency = 0.2,
+        BorderSizePixel = 0,
+        LayoutOrder = nextOrder(),
+    }, page)
+    corner(card, 0)
+    stroke(card, C.line, 0.92, 1)
+
+    local dot = new("Frame", {
+        Size = UDim2.fromOffset(5, 5),
+        Position = UDim2.fromOffset(14, 14),
+        BackgroundColor3 = color or C.good,
+        BorderSizePixel = 0,
+    }, card)
+    corner(dot, 0)
+
+    new("TextLabel", {
+        Text = title,
+        Font = FONT_BOLD,
+        TextSize = 10,
+        TextColor3 = color or C.good,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Position = UDim2.fromOffset(26, 9),
+        Size = UDim2.new(1, -40, 0, 16),
+    }, card)
+
+    new("TextLabel", {
+        Text = body,
+        Font = FONT,
+        TextSize = 9,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        TextWrapped = true,
+        Position = UDim2.fromOffset(14, 28),
+        Size = UDim2.new(1, -28, 0, 28),
+    }, card)
+
+    return card
+end
+
+local function makeEspCard(page, title, description, key, options, order, hideSwitch)
+    local headerHeight = 50
+    local rowHeight = 26
+    local gap = 3
+    local optionHeight = #options * rowHeight
+        + math.max(0, #options - 1) * gap
+        + 11
+
+    local card = new("Frame", {
+        Name = "Esp_" .. key,
+        Size = UDim2.new(1, 0, 0, headerHeight),
+        BackgroundColor3 = C.panel,
+        BorderSizePixel = 0,
+        ClipsDescendants = true,
+        LayoutOrder = order or nextOrder(),
+    }, page)
+    corner(card, 0)
+    stroke(card, C.line, 0.88, 1)
+
+    new("Frame", {
+        Size = UDim2.fromOffset(2, 28),
+        Position = UDim2.fromOffset(0, 11),
+        BackgroundColor3 = C.accent,
+        BackgroundTransparency = 0.45,
+        BorderSizePixel = 0,
+    }, card)
+
+    new("TextLabel", {
+        Text = title,
+        Font = FONT_BOLD,
+        TextSize = 12,
+        TextColor3 = C.text,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Position = UDim2.fromOffset(14, 6),
+        Size = UDim2.new(1, -134, 0, 18),
+        ZIndex = 2,
+    }, card)
+
+    new("TextLabel", {
+        Text = description,
+        Font = FONT,
+        TextSize = 9,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        Position = UDim2.fromOffset(14, 26),
+        Size = UDim2.new(1, -134, 0, 16),
+        ZIndex = 2,
+    }, card)
+
+    local chevron = new("TextLabel", {
+        Text = ">",
+        Font = FONT_BOLD,
+        TextSize = 14,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Center,
+        TextYAlignment = Enum.TextYAlignment.Center,
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(1, hideSwitch and -22 or -82, 0, headerHeight / 2),
+        Size = UDim2.fromOffset(20, 20),
+        Rotation = 0,
+        ZIndex = 3,
+    }, card)
+
+    local headerClick = new("TextButton", {
+        Text = "",
+        BackgroundTransparency = 1,
+        AutoButtonColor = false,
+        Size = hideSwitch and UDim2.new(1, 0, 0, headerHeight) or UDim2.new(1, -58, 0, headerHeight),
+        ZIndex = 5,
+    }, card)
+
+    local switchButton = new("TextButton", {
+        Text = "",
+        BackgroundTransparency = 1,
+        AutoButtonColor = false,
+        Position = UDim2.new(1, -54, 0, 10),
+        Size = UDim2.fromOffset(46, 30),
+        ZIndex = 8,
+    }, card)
+
+    local switchTrack, switchKnob, renderSwitch = makeSwitch(switchButton, CONFIG[key])
+    switchTrack.Position = UDim2.fromOffset(4, 5)
+    switchTrack.ZIndex = 2
+    renderSwitch(CONFIG[key])
+    toggleRenderers[key] = renderSwitch
+
+    if hideSwitch then
+        switchButton.Visible = false
+    end
+
+    local optionsFrame = new("Frame", {
+        Name = "Options",
+        Position = UDim2.fromOffset(0, headerHeight),
+        Size = UDim2.new(1, 0, 0, optionHeight),
+        BackgroundTransparency = 1,
+        Visible = false,
+        ZIndex = 1,
+    }, card)
+    new("UIPadding", {
+        PaddingTop = UDim.new(0, 5),
+        PaddingBottom = UDim.new(0, 6),
+        PaddingLeft = UDim.new(0, 14),
+        PaddingRight = UDim.new(0, 14),
+    }, optionsFrame)
+    new("UIListLayout", {
+        Padding = UDim.new(0, gap),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    }, optionsFrame)
+
+    local expanded = false
+    local optionButtons = {}
+
+    local function setExpanded(value)
+        expanded = value
+        if value then
+            optionsFrame.Visible = true
+        end
+        TweenService:Create(card, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            Size = UDim2.new(1, 0, 0, headerHeight + (value and optionHeight or 0)),
+        }):Play()
+        TweenService:Create(chevron, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            Rotation = value and 90 or 0,
+            TextColor3 = value and C.text or C.subtext,
+        }):Play()
+        if not value then
+            task.delay(0.24, function()
+                if not expanded and optionsFrame and optionsFrame.Parent then
+                    optionsFrame.Visible = false
+                end
+            end)
+        end
+    end
+
+    for index, option in ipairs(options) do
+        local optionRow = new("TextButton", {
+            Text = "",
+            BackgroundColor3 = C.panel2,
+            BackgroundTransparency = 0.55,
+            AutoButtonColor = false,
+            BorderSizePixel = 0,
+            Size = UDim2.new(1, 0, 0, rowHeight),
+            LayoutOrder = index,
+            ZIndex = 2,
+        }, optionsFrame)
+        corner(optionRow, 0)
+
+        new("TextLabel", {
+            Text = option.label,
+            Font = FONT_MED,
+            TextSize = 10,
+            TextColor3 = C.text,
+            BackgroundTransparency = 1,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            Position = UDim2.fromOffset(10, 0),
+            Size = UDim2.new(1, -56, 1, 0),
+            ZIndex = 3,
+        }, optionRow)
+
+        local optionSwitch = new("Frame", {
+            Size = UDim2.fromOffset(34, 18),
+            Position = UDim2.new(1, -44, 0.5, -9),
+            BackgroundColor3 = CONFIG[option.key] and C.accent or C.off,
+            BorderSizePixel = 0,
+            ZIndex = 3,
+        }, optionRow)
+        corner(optionSwitch, 0)
+
+        local optionKnob = new("Frame", {
+            Size = UDim2.fromOffset(12, 12),
+            Position = CONFIG[option.key]
+                and UDim2.fromOffset(19, 3)
+                or UDim2.fromOffset(3, 3),
+            BackgroundColor3 = CONFIG[option.key] and C.bg or C.accentDark,
+            BorderSizePixel = 0,
+            ZIndex = 4,
+        }, optionSwitch)
+        corner(optionKnob, 0)
+
+        optionButtons[option.key] = {
+            switch = optionSwitch,
+            knob = optionKnob,
+        }
+
+        local function renderOption()
+            local on = CONFIG[option.key]
+            TweenService:Create(optionSwitch, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                BackgroundColor3 = on and C.accent or C.off,
+            }):Play()
+            TweenService:Create(optionKnob, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                Position = on and UDim2.fromOffset(19, 3) or UDim2.fromOffset(3, 3),
+                BackgroundColor3 = on and C.bg or C.accentDark,
+            }):Play()
+        end
+
+        optionRow.MouseButton1Click:Connect(function()
+            CONFIG[option.key] = not CONFIG[option.key]
+            renderOption()
+            if refreshAll then
+                refreshAll()
+            end
+        end)
+
+        optionRow.MouseEnter:Connect(function()
+            TweenService:Create(optionRow, TweenInfo.new(0.12), {
+                BackgroundColor3 = C.panel2,
+                BackgroundTransparency = 0.25,
+            }):Play()
+        end)
+        optionRow.MouseLeave:Connect(function()
+            TweenService:Create(optionRow, TweenInfo.new(0.12), {
+                BackgroundColor3 = C.panel2,
+                BackgroundTransparency = 0.55,
+            }):Play()
+        end)
+    end
+
+    headerClick.MouseEnter:Connect(function()
+        TweenService:Create(card, TweenInfo.new(0.12), {BackgroundColor3 = C.panel2}):Play()
+    end)
+    headerClick.MouseLeave:Connect(function()
+        TweenService:Create(card, TweenInfo.new(0.12), {BackgroundColor3 = C.panel}):Play()
+    end)
+    switchButton.MouseEnter:Connect(function()
+        TweenService:Create(card, TweenInfo.new(0.12), {BackgroundColor3 = C.panel2}):Play()
+    end)
+    switchButton.MouseLeave:Connect(function()
+        TweenService:Create(card, TweenInfo.new(0.12), {BackgroundColor3 = C.panel}):Play()
+    end)
+
+    headerClick.MouseButton1Click:Connect(function()
+        setExpanded(not expanded)
+    end)
+
+    local function toggleMaster()
+        CONFIG[key] = not CONFIG[key]
+        renderSwitch(CONFIG[key])
+        if refreshAll then
+            refreshAll()
+        end
+    end
+
+    switchButton.MouseButton1Click:Connect(toggleMaster)
+
+    return card
+end
+
+local function makeAuraCard(page)
+    local key = "StunstickAura"
+    local headerHeight = 52
+    local rowHeight = 28
+    local gap = 4
+    local optionHeight = rowHeight + 11
+
+    local card = new("Frame", {
+        Name = "StunstickAuraCard",
+        Size = UDim2.new(1, 0, 0, headerHeight),
+        BackgroundColor3 = C.panel,
+        BorderSizePixel = 0,
+        ClipsDescendants = true,
+        LayoutOrder = nextOrder(),
+    }, page)
+    corner(card, 0)
+    stroke(card, C.line, 0.88, 1)
+
+    new("Frame", {
+        Size = UDim2.fromOffset(2, 28),
+        Position = UDim2.fromOffset(0, 11),
+        BackgroundColor3 = C.accent,
+        BackgroundTransparency = 0.45,
+        BorderSizePixel = 0,
+    }, card)
+
+    new("TextLabel", {
+        Text = "STUNSTICK AURA",
+        Font = FONT_BOLD,
+        TextSize = 12,
+        TextColor3 = C.text,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Position = UDim2.fromOffset(14, 6),
+        Size = UDim2.new(1, -112, 0, 18),
+        ZIndex = 2,
+    }, card)
+
+    new("TextLabel", {
+        Text = "Passive hits while the Rake is nearby. No range limit, no visual ring.",
+        Font = FONT,
+        TextSize = 9,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        Position = UDim2.fromOffset(14, 27),
+        Size = UDim2.new(1, -112, 0, 16),
+        ZIndex = 2,
+    }, card)
+
+    local chevron = new("TextLabel", {
+        Text = ">",
+        Font = FONT_BOLD,
+        TextSize = 14,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Center,
+        TextYAlignment = Enum.TextYAlignment.Center,
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(1, -82, 0, headerHeight / 2),
+        Size = UDim2.fromOffset(20, 20),
+        Rotation = 0,
+        ZIndex = 3,
+    }, card)
+
+    local headerClick = new("TextButton", {
+        Text = "",
+        BackgroundTransparency = 1,
+        AutoButtonColor = false,
+        Size = UDim2.new(1, -58, 0, headerHeight),
+        ZIndex = 5,
+    }, card)
+
+    local switchButton = new("TextButton", {
+        Text = "",
+        BackgroundTransparency = 1,
+        AutoButtonColor = false,
+        Position = UDim2.new(1, -54, 0, 11),
+        Size = UDim2.fromOffset(46, 30),
+        ZIndex = 8,
+    }, card)
+
+    local switchTrack, switchKnob, renderSwitch = makeSwitch(switchButton, CONFIG[key])
+    switchTrack.Position = UDim2.fromOffset(4, 5)
+    switchTrack.ZIndex = 2
+    renderSwitch(CONFIG[key])
+
+    local optionsFrame = new("Frame", {
+        Name = "Options",
+        Position = UDim2.fromOffset(0, headerHeight),
+        Size = UDim2.new(1, 0, 0, rowHeight + 11),
+        BackgroundTransparency = 1,
+        Visible = false,
+        ZIndex = 1,
+    }, card)
+    new("UIPadding", {
+        PaddingTop = UDim.new(0, 5),
+        PaddingBottom = UDim.new(0, 6),
+        PaddingLeft = UDim.new(0, 14),
+        PaddingRight = UDim.new(0, 14),
+    }, optionsFrame)
+    new("UIListLayout", {
+        Padding = UDim.new(0, gap),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    }, optionsFrame)
+
+    local autoRow = new("TextButton", {
+        Text = "",
+        BackgroundColor3 = C.panel2,
+        BackgroundTransparency = 0.55,
+        AutoButtonColor = false,
+        BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, rowHeight),
+        LayoutOrder = 1,
+        ZIndex = 2,
+    }, optionsFrame)
+    corner(autoRow, 0)
+
+    new("TextLabel", {
+        Text = "Auto Attack",
+        Font = FONT_MED,
+        TextSize = 10,
+        TextColor3 = C.text,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Position = UDim2.fromOffset(10, 0),
+        Size = UDim2.new(1, -58, 1, 0),
+        ZIndex = 3,
+    }, autoRow)
+
+    local autoSwitch = new("Frame", {
+        Size = UDim2.fromOffset(34, 18),
+        Position = UDim2.new(1, -44, 0.5, -9),
+        BackgroundColor3 = CONFIG.StunstickAura_Auto and C.accent or C.off,
+        BorderSizePixel = 0,
+        ZIndex = 3,
+    }, autoRow)
+    corner(autoSwitch, 0)
+
+    local autoKnob = new("Frame", {
+        Size = UDim2.fromOffset(12, 12),
+        Position = CONFIG.StunstickAura_Auto
+            and UDim2.fromOffset(19, 3)
+            or UDim2.fromOffset(3, 3),
+        BackgroundColor3 = CONFIG.StunstickAura_Auto and C.bg or C.accentDark,
+        BorderSizePixel = 0,
+        ZIndex = 4,
+    }, autoSwitch)
+    corner(autoKnob, 0)
+
+    local function renderAuto()
+        local on = CONFIG.StunstickAura_Auto
+        TweenService:Create(autoSwitch, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            BackgroundColor3 = on and C.accent or C.off,
+        }):Play()
+        TweenService:Create(autoKnob, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            Position = on and UDim2.fromOffset(19, 3) or UDim2.fromOffset(3, 3),
+            BackgroundColor3 = on and C.bg or C.accentDark,
+        }):Play()
+    end
+
+    autoRow.MouseButton1Click:Connect(function()
+        CONFIG.StunstickAura_Auto = not CONFIG.StunstickAura_Auto
+        renderAuto()
+        if refreshAll then
+            refreshAll()
+        end
+    end)
+
+    local expanded = false
+    local function setExpanded(value)
+        expanded = value
+        if value then
+            optionsFrame.Visible = true
+        end
+        TweenService:Create(card, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            Size = UDim2.new(1, 0, 0, headerHeight + (value and optionHeight or 0)),
+        }):Play()
+        TweenService:Create(chevron, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            Rotation = value and 90 or 0,
+            TextColor3 = value and C.text or C.subtext,
+        }):Play()
+        if not value then
+            task.delay(0.24, function()
+                if not expanded and optionsFrame and optionsFrame.Parent then
+                    optionsFrame.Visible = false
+                end
+            end)
+        end
+    end
+
+    headerClick.MouseEnter:Connect(function()
+        TweenService:Create(card, TweenInfo.new(0.12), {BackgroundColor3 = C.panel2}):Play()
+    end)
+    headerClick.MouseLeave:Connect(function()
+        TweenService:Create(card, TweenInfo.new(0.12), {BackgroundColor3 = C.panel}):Play()
+    end)
+    switchButton.MouseEnter:Connect(function()
+        TweenService:Create(card, TweenInfo.new(0.12), {BackgroundColor3 = C.panel2}):Play()
+    end)
+    switchButton.MouseLeave:Connect(function()
+        TweenService:Create(card, TweenInfo.new(0.12), {BackgroundColor3 = C.panel}):Play()
+    end)
+
+    headerClick.MouseButton1Click:Connect(function()
+        setExpanded(not expanded)
+    end)
+    switchButton.MouseButton1Click:Connect(function()
+        CONFIG[key] = not CONFIG[key]
+        renderSwitch(CONFIG[key])
+        if refreshAll then
+            refreshAll()
+        end
+    end)
+
+    return card
+end
+
+----------------------------------------------------------------
+-- Player tab
+----------------------------------------------------------------
+
+do
+    local group = makeCollapsibleGroup(
+        pagePlayer,
+        "EXPLOIT",
+        "Stamina and movement utilities for the player."
+    )
+    makeToggle(group.body, "InfiniteStamina", "Infinite Stamina", "The game's real stamina stays locked at 100.")
+    makeToggle(group.body, "NoJumpCooldown", "No Jump Cooldown", "Removes the game's jump delay and jump stamina cost.")
+    makeToggle(group.body, "InfiniteJump", "Infinite Jump", "Press jump again in mid-air to keep climbing.")
+end
+
+----------------------------------------------------------------
+-- Visual tab
+----------------------------------------------------------------
+
+do
+    local group = makeCollapsibleGroup(
+        pageVisual,
+        "FULLBRIGHT",
+        "Lighting and atmosphere controls."
+    )
+    makeToggle(group.body, "Fullbright", "Fullbright", "Brightens the whole map for better visibility.")
+    makeToggle(group.body, "NoFog", "No Fog", "Removes fog and atmosphere density.")
+end
+
+do
+    local group = makeCollapsibleGroup(
+        pageVisual,
+        "ESP",
+        "Reveal players, the Rake, flare guns, traps and scrap."
+    )
+
+    makeEspCard(group.body, "ESP PLAYER", "Track players with health-based colors, gear and body light.", "EspPlayer", {
+        { key = "EspPlayer_HP", label = "Show Health" },
+        { key = "EspPlayer_Inventory", label = "Show Inventory" },
+        { key = "EspPlayer_Distance", label = "Show Distance" },
+        { key = "EspPlayer_Light", label = "Show Light" },
+    })
+
+    makeEspCard(group.body, "ESP RAKE", "Health, range, target and sniff state.", "EspRake", {
+        { key = "EspRake_HP", label = "Show Health" },
+        { key = "EspRake_Distance", label = "Show Distance" },
+        { key = "EspRake_Target", label = "Show Target" },
+        { key = "EspRake_Light", label = "Show Light" },
+    })
+
+    makeEspCard(group.body, "ESP FLARE GUN", "Find flare gun pickups in the map. Basecamp clues are ignored.", "EspFlareGun", {
+        { key = "EspFlareGun_Distance", label = "Show Distance" },
+        { key = "EspFlareGun_Light", label = "Show Light" },
+    })
+
+    makeEspCard(group.body, "ESP TRAP", "Map traps are orange, placed traps are white.", "EspTrap", {
+        { key = "EspTrap_Distance", label = "Show Distance" },
+        { key = "EspTrap_Light", label = "Show Light" },
+    })
+
+    makeEspCard(group.body, "ESP SCRAP", "Find yellow scrap with level, sell points and distance.", "EspScrap", {
+        { key = "EspScrap_Distance", label = "Show Distance" },
+        { key = "EspScrap_Level", label = "Show Level" },
+        { key = "EspScrap_Points", label = "Show Points" },
+        { key = "EspScrap_Light", label = "Show Light" },
+    })
+
+    makeEspCard(group.body, "ESP SUPPLYBOX", "Find orange supply crates with their tools and distance.", "EspSupplybox", {
+        { key = "EspSupplybox_Distance", label = "Show Distance" },
+        { key = "EspSupplybox_Tools", label = "Show Tools" },
+        { key = "EspSupplybox_Light", label = "Show Light" },
+    })
+end
+
+do
+    local group = makeCollapsibleGroup(
+        pageVisual,
+        "MAP",
+        "Day/night time, power station controls and live readings."
+    )
+    makeEspCard(group.body, "DAY/NIGHT", "Current day/night state and time.", "DayNight", {
+        { key = "DayNight_Show", label = "Show Day/Night And Time" },
+    }, nil, true)
+    makeEspCard(group.body, "POWER STATION", "Keeps the station online and blocks facility power drain.", "PowerStation", {
+        { key = "ShowVoltmeter", label = "Show Voltmeter" },
+    }, nil, true)
+    makeEspCard(group.body, "RAKE", "Live Rake tracker, warnings and alerts.", "RakeTracker", {
+        { key = "RakeTracker", label = "Show Rake Tracker" },
+        { key = "RakeTracker_Target", label = "Show Target Warning" },
+        { key = "RakeTracker_Speed", label = "Show Speed & ETA" },
+        { key = "RakeTracker_Alerts", label = "Show Alerts" },
+        { key = "RakeTracker_Tracer", label = "Show Tracer" },
+        { key = "RakeTracker_Blood", label = "Show Blood Hour" },
+        { key = "RakeTracker_Enrage", label = "Show Enrage Meter" },
+    }, nil, true)
+end
+
+----------------------------------------------------------------
+-- Exploit tab
+----------------------------------------------------------------
+
+do
+    local group = makeCollapsibleGroup(
+        pageExploit,
+        "ITEM",
+        "Tool, trap and vision utilities."
+    )
+    makeAuraCard(group.body)
+    makeToggle(group.body, "AntiTrap", "Anti Trap", "Blocks trap effects and camera lock, then auto-releases you on contact.")
+    makeToggle(group.body, "InfiniteNightvision", "Infinite Nightvision", "Keeps the game's NVG bar full and stops battery drain.")
+    makeToggle(group.body, "InstantKillRake", "Instant Kill Rake", "Kills the Rake instantly when it touches any trap.")
+end
+
+-- Collect group: new group for scrap collection
+do
+    local group = makeCollapsibleGroup(
+        pageExploit,
+        "COLLECT",
+        "Scrap collection utilities."
+    )
+    makeToggle(group.body, "AutoCollectScrap", "Auto Collect Scrap", "Teleports to scrap and collects it automatically.")
+    
+    -- Duration display row (label only, not a toggle)
+    local durationRow = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 48),
+        BackgroundColor3 = C.panel,
+        BorderSizePixel = 0,
+        LayoutOrder = nextOrder(),
+    }, group.body)
+    corner(durationRow, 0)
+    stroke(durationRow, C.line, 0.88, 1)
+    
+    -- Accent bar (same style as toggles)
+    new("Frame", {
+        Size = UDim2.fromOffset(2, 26),
+        Position = UDim2.fromOffset(0, 11),
+        BackgroundColor3 = C.accent,
+        BackgroundTransparency = 0.45,
+        BorderSizePixel = 0,
+    }, durationRow)
+
+    -- Duration title
+    new("TextLabel", {
+        Text = "Duration",
+        Font = FONT_BOLD,
+        TextSize = 12,
+        TextColor3 = C.text,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Position = UDim2.fromOffset(14, 5),
+        Size = UDim2.new(1, -78, 0, 18),
+        ZIndex = 2,
+    }, durationRow)
+
+    new("TextLabel", {
+        Text = "Click the number to change it.",
+        Font = FONT,
+        TextSize = 9,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Position = UDim2.fromOffset(14, 24),
+        Size = UDim2.new(1, -78, 0, 16),
+        ZIndex = 2,
+    }, durationRow)
+
+    -- Duration number display (number only, not an on/off switch)
+    local durationValue = new("TextLabel", {
+        Text = tostring(CONFIG.AutoCollectScrapDuration or 5) .. "s",
+        Font = FONT_BOLD,
+        TextSize = 13,
+        TextColor3 = C.gold,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Right,
+        Position = UDim2.new(1, -58, 0, 0),
+        Size = UDim2.fromOffset(48, 48),
+        ZIndex = 3,
+    }, durationRow)
+
+    -- Invisible button over the number so the click always registers
+    local durationClick = new("TextButton", {
+        Text = "",
+        BackgroundTransparency = 1,
+        AutoButtonColor = false,
+        Position = UDim2.new(1, -78, 0, 0),
+        Size = UDim2.fromOffset(78, 48),
+        ZIndex = 4,
+    }, durationRow)
+
+    local durationCycle = { 5, 10, 15, 30 }
+    local durationIndex = 1
+    for index, value in ipairs(durationCycle) do
+        if value == CONFIG.AutoCollectScrapDuration then
+            durationIndex = index
+            break
+        end
+    end
+    durationClick.MouseButton1Click:Connect(function()
+        durationIndex = durationIndex + 1
+        if durationIndex > #durationCycle then
+            durationIndex = 1
+        end
+        CONFIG.AutoCollectScrapDuration = durationCycle[durationIndex]
+        durationValue.Text = tostring(CONFIG.AutoCollectScrapDuration) .. "s"
+    end)
+
+    durationClick.MouseEnter:Connect(function()
+        TweenService:Create(durationRow, TweenInfo.new(0.12), { BackgroundColor3 = C.panel2 }):Play()
+    end)
+    durationClick.MouseLeave:Connect(function()
+        TweenService:Create(durationRow, TweenInfo.new(0.12), { BackgroundColor3 = C.panel }):Play()
+    end)
+end
+
+-- Auto Collect Scrap: activation loop is defined at the bottom of the
+-- script, after autoCollectScrap() exists. Do not start it here.
+
+local exploitStatus
+local antiStatus
+do
+    local statusPanel = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 62),
+        BackgroundColor3 = C.panel,
+        BackgroundTransparency = 0.25,
+        BorderSizePixel = 0,
+        LayoutOrder = nextOrder(),
+    }, pageExploit)
+    corner(statusPanel, 0)
+    stroke(statusPanel, C.line, 0.92, 1)
+
+    local statusDot2 = new("Frame", {
+        Size = UDim2.fromOffset(5, 5),
+        Position = UDim2.fromOffset(14, 15),
+        BackgroundColor3 = C.good,
+        BorderSizePixel = 0,
+    }, statusPanel)
+    corner(statusDot2, 0)
+
+    exploitStatus = new("TextLabel", {
+        Text = "StunStick: checking...",
+        Font = FONT_MED,
+        TextSize = 10,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        Position = UDim2.fromOffset(26, 8),
+        Size = UDim2.new(1, -38, 0, 18),
+    }, statusPanel)
+
+    antiStatus = new("TextLabel", {
+        Text = "Anti Trap: OFF",
+        Font = FONT_MED,
+        TextSize = 10,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        Position = UDim2.fromOffset(26, 31),
+        Size = UDim2.new(1, -38, 0, 18),
+    }, statusPanel)
+end
+
+----------------------------------------------------------------
+-- Footer
+----------------------------------------------------------------
+
+new("Frame", {
+    Size = UDim2.new(1, -28, 0, 1),
+    Position = UDim2.new(0, 14, 1, -38),
+    BackgroundColor3 = C.line,
+    BackgroundTransparency = 0.86,
+    BorderSizePixel = 0,
+}, main)
+
+new("TextLabel", {
+    Text = "M  toggle  •  drag header to move",
+    Font = FONT,
+    TextSize = 9,
+    TextColor3 = C.subtext,
+    BackgroundTransparency = 1,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    Position = UDim2.new(0, 14, 1, -28),
+    Size = UDim2.new(0.7, 0, 0, 18),
+}, main)
+
+new("TextLabel", {
+    Text = "STIVA  •  V2.0",
+    Font = FONT_BOLD,
+    TextSize = 9,
+    TextColor3 = C.accentDark,
+    BackgroundTransparency = 1,
+    TextXAlignment = Enum.TextXAlignment.Right,
+    Position = UDim2.new(0.7, 0, 1, -28),
+    Size = UDim2.new(0.3, -14, 0, 18),
+}, main)
+
+----------------------------------------------------------------
+-- Mini button and open / close
+----------------------------------------------------------------
+
+local mini = new("TextButton", {
+    Name = "StivaRakeMini",
+    Text = "□",
+    Font = FONT_BOLD,
+    TextSize = 14,
+    TextColor3 = C.text,
+    BackgroundColor3 = C.bg,
+    BackgroundTransparency = 0.1,
+    AutoButtonColor = false,
+    BorderSizePixel = 0,
+    Size = UDim2.fromOffset(40, 40),
+    Position = UDim2.new(0, 14, 0.5, -20),
+    Visible = true,
+    ZIndex = 30,
+}, gui)
+corner(mini, 0)
+stroke(mini, C.line, 1, 1.5)
+
+local function updateBaseScale()
+    local camera = Workspace.CurrentCamera
+    local viewport = camera and camera.ViewportSize or Vector2.new(1280, 720)
+    local fit = math.min(1, (viewport.X - 24) / BASE_W, (viewport.Y - 24) / BASE_H)
+    baseScale = math.clamp(fit, 0.42, 1)
+    uiScale.Scale = baseScale
+end
+
+local viewportConnection
+local function bindViewport()
+    if viewportConnection then
+        viewportConnection:Disconnect()
+        viewportConnection = nil
+    end
+    local camera = Workspace.CurrentCamera
+    if camera then
+        viewportConnection = camera:GetPropertyChangedSignal("ViewportSize"):Connect(updateBaseScale)
+        track(viewportConnection)
+    end
+    updateBaseScale()
+end
+
+track(Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(bindViewport))
+bindViewport()
+
+local function openUI(tabName)
+    closeSerial = closeSerial + 1
+    if not uiOpen then
+        uiOpen = true
+        main.Visible = true
+        mini.Visible = false
+        uiScale.Scale = baseScale * 0.9
+        applyCursor(true)
+        TweenService:Create(uiScale, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+            Scale = baseScale,
+        }):Play()
+    end
+    if tabName and pages[tabName] then
+        selectTab(tabName, true)
+    end
+end
+
+local function closeUI()
+    if not uiOpen then
+        return
+    end
+    uiOpen = false
+    closeSerial = closeSerial + 1
+    local serial = closeSerial
+    applyCursor(false)
+    TweenService:Create(uiScale, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+        Scale = baseScale * 0.9,
+    }):Play()
+    task.delay(0.17, function()
+        if serial == closeSerial and not uiOpen then
+            main.Visible = false
+            mini.Visible = true
+            uiScale.Scale = baseScale
+        end
+    end)
+end
+
+local lastToggleRequest = 0
+
+local function requestToggle()
+    if os.clock() - lastToggleRequest < 0.25 then
+        return
+    end
+    lastToggleRequest = os.clock()
+    if uiOpen then
+        closeUI()
+    else
+        openUI()
+    end
+end
+
+genv.StivaRakeOpenUI = function(tabName)
+    openUI(tabName)
+end
+genv.StivaRakeCloseUI = closeUI
+
+closeButton.MouseButton1Click:Connect(closeUI)
+mini.MouseButton1Click:Connect(function()
+    openUI()
+end)
+
+track(UserInputService.InputBegan:Connect(function(input)
+    if input.KeyCode == Enum.KeyCode.M and not UserInputService:GetFocusedTextBox() then
+        requestToggle()
+    end
+end))
+
+pcall(function()
+    local actionService = game:GetService("ContextActionService")
+    actionService:BindActionAtPriority("StivaRakeToggle", function(_, state)
+        if UserInputService:GetFocusedTextBox() then
+            return Enum.ContextActionResult.Pass
+        end
+        if state == Enum.UserInputState.Begin then
+            requestToggle()
+        end
+        return Enum.ContextActionResult.Sink
+    end, false, 3000, Enum.KeyCode.M)
+end)
+
+track(RunService.RenderStepped:Connect(function()
+    if uiOpen and isPC then
+        if UserInputService.MouseBehavior ~= Enum.MouseBehavior.Default then
+            UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+        end
+        if not UserInputService.MouseIconEnabled then
+            UserInputService.MouseIconEnabled = true
+        end
+    end
+end))
+
+applyCursor(false)
+
+----------------------------------------------------------------
+-- Dragging
+----------------------------------------------------------------
+
+local dragging = false
+local dragStart
+local startPosition
+
+header.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        local target
+        local targetOk = pcall(function()
+            target = input.Target
+        end)
+        if targetOk and target and target:IsA("GuiButton") then
+            return
+        end
+        dragging = true
+        dragStart = input.Position
+        startPosition = main.Position
+    end
+end)
+
+track(UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1
+        or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = false
+    end
+end))
+
+track(UserInputService.InputChanged:Connect(function(input)
+    if dragging
+        and (input.UserInputType == Enum.UserInputType.MouseMovement
+            or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        main.Position = UDim2.new(
+            startPosition.X.Scale,
+            startPosition.X.Offset + delta.X,
+            startPosition.Y.Scale,
+            startPosition.Y.Offset + delta.Y
+        )
+    end
+end))
+
+----------------------------------------------------------------
+-- Notifications
+----------------------------------------------------------------
+
+local notifyHolder = new("Frame", {
+    Name = "StivaRakeNotifications",
+    BackgroundTransparency = 1,
+    AnchorPoint = Vector2.new(0, 1),
+    Position = UDim2.new(0, 14, 1, -14),
+    Size = UDim2.new(0, 270, 0, 0),
+    AutomaticSize = Enum.AutomaticSize.Y,
+    ZIndex = 40,
+}, gui)
+
+new("UIListLayout", {
+    Padding = UDim.new(0, 6),
+    SortOrder = Enum.SortOrder.LayoutOrder,
+    HorizontalAlignment = Enum.HorizontalAlignment.Left,
+    VerticalAlignment = Enum.VerticalAlignment.Bottom,
+}, notifyHolder)
+
+local notifyOrder = 0
+local activeToasts = {}
+
+local function escapeRichText(value)
+    local text = tostring(value or "")
+    text = text:gsub("&", "&amp;")
+    text = text:gsub("<", "&lt;")
+    text = text:gsub(">", "&gt;")
+    text = text:gsub('"', "&quot;")
+    return text
+end
+
+local function forgetToast(toast)
+    for index = #activeToasts, 1, -1 do
+        if activeToasts[index].toast == toast then
+            table.remove(activeToasts, index)
+        end
+    end
+end
+
+local function dismissToast(toast, label, accent, strokeObject)
+    if not toast or not toast.Parent or toast:GetAttribute("StivaDismissing") then
+        return
+    end
+    toast:SetAttribute("StivaDismissing", true)
+    TweenService:Create(toast, TweenInfo.new(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+        BackgroundTransparency = 1,
+    }):Play()
+    TweenService:Create(label, TweenInfo.new(0.3), {TextTransparency = 1}):Play()
+    TweenService:Create(accent, TweenInfo.new(0.3), {BackgroundTransparency = 1}):Play()
+    if strokeObject then
+        TweenService:Create(strokeObject, TweenInfo.new(0.3), {Transparency = 1}):Play()
+    end
+    task.delay(0.34, function()
+        if toast and toast.Parent then
+            toast:Destroy()
+        end
+        forgetToast(toast)
+    end)
+end
+
+local function notify(title, message, color)
+    notifyOrder = notifyOrder + 1
+    local toast = new("Frame", {
+        Name = "Toast",
+        Size = UDim2.new(1, 0, 0, 38),
+        BackgroundColor3 = C.bg2,
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ClipsDescendants = true,
+        LayoutOrder = notifyOrder,
+        ZIndex = 41,
+    }, notifyHolder)
+    corner(toast, 0)
+    local strokeObject = stroke(toast, C.line, 1, 1)
+    strokeObject.Transparency = 1
+
+    local accent = new("Frame", {
+        Size = UDim2.fromOffset(3, 20),
+        Position = UDim2.fromOffset(0, 9),
+        BackgroundColor3 = color or C.good,
+        BackgroundTransparency = 1,
+        BorderSizePixel = 0,
+        ZIndex = 42,
+    }, toast)
+    corner(accent, 0)
+
+    local slide = new("Frame", {
+        Size = UDim2.fromScale(1, 1),
+        Position = UDim2.fromOffset(-10, 0),
+        BackgroundTransparency = 1,
+        ZIndex = 42,
+    }, toast)
+
+    local label = new("TextLabel", {
+        Text = "<b>" .. escapeRichText(title) .. "</b>   " .. escapeRichText(message),
+        RichText = true,
+        Font = FONT,
+        TextSize = 10,
+        TextColor3 = C.text,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(14, 0),
+        Size = UDim2.new(1, -26, 1, 0),
+        TextTransparency = 1,
+        ZIndex = 43,
+    }, slide)
+
+    TweenService:Create(toast, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+        BackgroundTransparency = 0.1,
+    }):Play()
+    TweenService:Create(strokeObject, TweenInfo.new(0.2), {Transparency = 0.7}):Play()
+    TweenService:Create(accent, TweenInfo.new(0.2), {BackgroundTransparency = 0}):Play()
+    TweenService:Create(label, TweenInfo.new(0.2), {TextTransparency = 0}):Play()
+    TweenService:Create(slide, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+        Position = UDim2.fromOffset(0, 0),
+    }):Play()
+
+    table.insert(activeToasts, {
+        toast = toast,
+        label = label,
+        accent = accent,
+        stroke = strokeObject,
+    })
+
+    if #activeToasts > 6 then
+        local oldest = table.remove(activeToasts, 1)
+        if oldest then
+            dismissToast(oldest.toast, oldest.label, oldest.accent, oldest.stroke)
+        end
+    end
+
+    task.delay(4.5, function()
+        dismissToast(toast, label, accent, strokeObject)
+    end)
+end
+
+genv.StivaRakeNotify = function(title, message, color)
+    notify(title or "INFO", message or "", color or C.good)
+end
+
+----------------------------------------------------------------
+-- Spawn notifications
+----------------------------------------------------------------
+
+local function watchPlayer(player)
+    track(player.CharacterAdded:Connect(function(character)
+        task.defer(function()
+            task.wait(0.12)
+            if not gui.Parent or player.Character ~= character then
+                return
+            end
+            if not character:IsDescendantOf(Workspace) then
+                return
+            end
+            if player == LP then
+                notify("SPAWNED", "You are back in the map", C.blue)
+            else
+                notify("SPAWNED", escapeRichText(player.DisplayName) .. " joined the map", C.blue)
+            end
+        end)
+    end))
+end
+
+for _, player in ipairs(Players:GetPlayers()) do
+    watchPlayer(player)
+end
+track(Players.PlayerAdded:Connect(watchPlayer))
+
+local rakeWasPresent = Workspace:FindFirstChild("Rake") ~= nil
+track(Workspace.ChildAdded:Connect(function(child)
+    if child.Name == "Rake" and child:IsA("Model") and not rakeWasPresent then
+        rakeWasPresent = true
+        notify("RAKE SPAWNED", "The Rake is in the map", C.rake)
+    end
+end))
+track(Workspace.ChildRemoved:Connect(function(child)
+    if child.Name == "Rake" then
+        rakeWasPresent = false
+    end
+end))
+
+----------------------------------------------------------------
+-- UI cleanup
+----------------------------------------------------------------
+
+local function cleanupUI()
+    for _, connection in ipairs(uiConnections) do
+        pcall(function()
+            connection:Disconnect()
+        end)
+    end
+    uiConnections = {}
+    pcall(function()
+        game:GetService("ContextActionService"):UnbindAction("StivaRakeToggle")
+    end)
+    if isPC then
+        pcall(function()
+            UserInputService.MouseIconEnabled = true
+            UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+        end)
+    end
+end
+
+selectTab("Player", false)
+task.delay(0.35, function()
+    if gui.Parent then
+        notify("LOADED", "Press M to open the menu", C.good)
+    end
+end)
+
+----------------------------------------------------------------
+-- ESP helpers
+----------------------------------------------------------------
+
+local esp = {}
+local oldEspFolder = Workspace:FindFirstChild("StivaESPStorage")
+if oldEspFolder then
+    oldEspFolder:Destroy()
+end
+local espFolder = new("Folder", { Name = "StivaESPStorage" }, Workspace)
+
+local function resolveAdornee(instance)
+    if instance:IsA("BasePart") then
+        return instance
+    end
+    if instance:IsA("Model") then
+        return instance.PrimaryPart or instance:FindFirstChildWhichIsA("BasePart", true)
+    end
+    return instance:FindFirstChild("Handle") or instance:FindFirstChildWhichIsA("BasePart", true) or instance
+end
+
+local function addHighlight(target, color)
+    local highlight = Instance.new("Highlight")
+    highlight.Name = "StivaESP"
+    highlight.Adornee = target
+    highlight.FillColor = color
+    highlight.FillTransparency = 0.68
+    highlight.OutlineColor = color
+    highlight.OutlineTransparency = 0.02
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    highlight.Parent = espFolder
+    return highlight
+end
+
+local function makeBillboard(adornee, offsetY, width, height)
+    local billboard = Instance.new("BillboardGui")
+    billboard.Name = "StivaESP"
+    billboard.Adornee = resolveAdornee(adornee)
+    billboard.AlwaysOnTop = true
+    billboard.LightInfluence = 0
+    billboard.Size = UDim2.fromOffset(width, height)
+    billboard.StudsOffset = Vector3.new(0, offsetY, 0)
+    billboard.MaxDistance = 2000
+    billboard.Parent = espFolder
+    return billboard
+end
+
+local function makeText(billboard, text, color, size, y, height, bold)
+    return new("TextLabel", {
+        Text = text,
+        RichText = true,
+        Font = FONT_BOLD,
+        TextSize = size,
+        TextColor3 = color,
+        TextStrokeTransparency = 0.22,
+        TextStrokeColor3 = Color3.new(0, 0, 0),
+        BackgroundTransparency = 1,
+        TextWrapped = false,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        TextXAlignment = Enum.TextXAlignment.Center,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        Position = UDim2.fromOffset(0, y or 0),
+        Size = UDim2.new(1, 0, 0, height or 18),
+    }, billboard)
+end
+
+local function renderBillboardLines(entry, titleText, titleColor, lines, width)
+    if not (entry and entry.title and entry.detail and entry.billboard) then
+        return
+    end
+    entry.title.Text = titleText
+    entry.title.TextColor3 = titleColor
+    local text = table.concat(lines, "\n")
+    entry.detail.Text = text
+    entry.detail.Visible = text ~= ""
+    local lineCount = #lines
+    local detailHeight = lineCount * 13
+    entry.detail.Position = UDim2.fromOffset(0, 18)
+    entry.detail.Size = UDim2.new(1, 0, 0, math.max(0, detailHeight))
+    entry.billboard.Size = UDim2.fromOffset(
+        width,
+        20 + (lineCount > 0 and detailHeight + 2 or 0)
+    )
+end
+
+local function removeEntry(key)
+    local entry = esp[key]
+    if not entry then
+        return
+    end
+    if entry.highlight then
+        pcall(function()
+            entry.highlight:Destroy()
+        end)
+    end
+    if entry.billboard then
+        pcall(function()
+            entry.billboard:Destroy()
+        end)
+    end
+    esp[key] = nil
+end
+
+local function prune(kind, keep)
+    for key, entry in pairs(esp) do
+        if entry.kind == kind and not keep[key] then
+            removeEntry(key)
+        end
+    end
+end
+
+local function getRoot()
+    local character = LP.Character
+    return character,
+        character and character:FindFirstChild("HumanoidRootPart"),
+        character and character:FindFirstChildOfClass("Humanoid")
+end
+
+local function distanceTo(position)
+    local _, root = getRoot()
+    if not root or not position then
+        return 0
+    end
+    return (root.Position - position).Magnitude
+end
+
+local function formatDistance(position)
+    if not position then
+        return "--"
+    end
+    return string.format("%.1f m", distanceTo(position))
+end
+
+local function pivotPosition(instance)
+    if not instance then
+        return nil
+    end
+    if instance:IsA("BasePart") then
+        return instance.Position
+    end
+    local ok, pivot = pcall(function()
+        return instance:GetPivot().Position
+    end)
+    return ok and pivot or nil
+end
+
+local function getInventory(player)
+    local items = {}
+    local backpack = player:FindFirstChildOfClass("Backpack")
+    if backpack then
+        for _, tool in ipairs(backpack:GetChildren()) do
+            if tool:IsA("Tool") then
+                table.insert(items, tool.Name)
+            end
+        end
+    end
+    local character = player.Character
+    if character then
+        for _, tool in ipairs(character:GetChildren()) do
+            if tool:IsA("Tool") then
+                table.insert(items, tool.Name .. " (held)")
+            end
+        end
+    end
+    return items
+end
+
+local function formatInventoryLines(items, color)
+    local lines = {}
+    if #items == 0 then
+        return lines
+    end
+
+    -- Keep every tool visible: wrap the list into short lines instead of
+    -- cutting it off with "...". The player billboard grows to fit the lines.
+    local maxChars = 40
+    local current = ""
+    for _, item in ipairs(items) do
+        local label = escapeRichText(item)
+        local piece = (current == "" and "" or "  •  ") .. label
+        if current == "" then
+            current = "• " .. label
+        elseif #current + #piece > maxChars then
+            table.insert(lines, current)
+            current = "• " .. label
+        else
+            current = current .. piece
+        end
+    end
+    if current ~= "" then
+        table.insert(lines, current)
+    end
+
+    local hex = "FFD25A"
+    if color then
+        local function channel(value)
+            return math.floor(math.clamp(value, 0, 1) * 255 + 0.5)
+        end
+        hex = string.format("%02X%02X%02X", channel(color.R), channel(color.G), channel(color.B))
+    end
+    for index, line in ipairs(lines) do
+        lines[index] = '<font color="#' .. hex .. '">' .. line .. "</font>"
+    end
+    return lines
+end
+
+local function playerHealthColor(humanoid)
+    local maxHealth = humanoid and humanoid.MaxHealth or 100
+    local health = humanoid and humanoid.Health or maxHealth
+    local ratio = 1
+    if maxHealth > 0 then
+        ratio = math.clamp(health / maxHealth, 0, 1)
+    end
+
+    -- Green at full health, then yellow, orange and red as health drops.
+    if ratio >= 2 / 3 then
+        return C.gold:Lerp(C.player, (ratio - 2 / 3) / (1 / 3))
+    elseif ratio >= 1 / 3 then
+        return C.orange:Lerp(C.gold, (ratio - 1 / 3) / (1 / 3))
+    end
+    return C.rake:Lerp(C.orange, ratio / (1 / 3))
+end
+
+----------------------------------------------------------------
+-- Player ESP
+----------------------------------------------------------------
+
+local function updatePlayerESP()
+    local keep = {}
+
+    if CONFIG.EspPlayer then
+        for _, player in ipairs(Players:GetPlayers()) do
+            if player ~= LP then
+                local character = player.Character
+                local head = character and character:FindFirstChild("Head")
+                if head then
+                    local key = "player_" .. player.UserId
+                    keep[key] = true
+                    local entry = esp[key]
+                    if not entry or entry.character ~= character then
+                        removeEntry(key)
+                        entry = {
+                            kind = "player",
+                            target = player,
+                            character = character,
+                        }
+                        entry.highlight = addHighlight(character, C.player)
+                        entry.billboard = makeBillboard(head, 2.65, 300, 40)
+                        entry.title = makeText(entry.billboard, "", C.player, 13, 0, 18, true)
+                        entry.detail = makeText(entry.billboard, "", Color3.fromRGB(200, 255, 210), 10, 18, 16, true)
+                        entry.detail.TextTruncate = Enum.TextTruncate.None
+                        esp[key] = entry
+                    end
+
+                    entry.highlight.Enabled = CONFIG.EspPlayer_Light
+
+                    local displayName = player.DisplayName ~= "" and player.DisplayName or player.Name
+                    local humanoid = character:FindFirstChildOfClass("Humanoid")
+                    local healthColor = playerHealthColor(humanoid)
+                    if entry.highlight then
+                        entry.highlight.FillColor = healthColor
+                        entry.highlight.OutlineColor = healthColor
+                    end
+                    local detailColor = healthColor:Lerp(Color3.new(1, 1, 1), 0.45)
+                    if entry.detail then
+                        entry.detail.TextColor3 = detailColor
+                    end
+                    local lines = {}
+
+                    -- Inventory is shown directly below the name. Every tool gets
+                    -- its own short line so a full backpack never turns into "...".
+                    if CONFIG.EspPlayer_Inventory then
+                        for _, line in ipairs(formatInventoryLines(getInventory(player), detailColor)) do
+                            table.insert(lines, line)
+                        end
+                    end
+                    if CONFIG.EspPlayer_HP and humanoid then
+                        table.insert(lines, "HP " .. math.floor(humanoid.Health) .. "/" .. math.floor(humanoid.MaxHealth))
+                    end
+                    if CONFIG.EspPlayer_Distance and head then
+                        table.insert(lines, formatDistance(head.Position))
+                    end
+
+                    renderBillboardLines(entry, escapeRichText(displayName), healthColor, lines, 300)
+                end
+            end
+        end
+    end
+
+    prune("player", keep)
+end
+
+----------------------------------------------------------------
+-- Rake ESP
+----------------------------------------------------------------
+
+local function playerLabel(player)
+    return player.DisplayName ~= "" and player.DisplayName or player.Name
+end
+
+local function resolveTargetName(value)
+    if not value then
+        return nil
+    end
+    if value:IsA("Player") then
+        return playerLabel(value)
+    end
+
+    local current = value
+    local fallback = value.Name
+    if current:IsA("Humanoid") or current:IsA("BasePart") then
+        current = current.Parent
+    end
+
+    while current and current ~= Workspace do
+        if current:IsA("Model") then
+            local player = Players:GetPlayerFromCharacter(current)
+            if player then
+                return playerLabel(player)
+            end
+            if current.Name ~= "" then
+                fallback = current.Name
+            end
+        end
+        current = current.Parent
+    end
+
+    return fallback
+end
+
+local rakeSniffSound = nil
+local rakeSniffUntil = 0
+
+local function getRakeSniffSound(rake)
+    if rakeSniffSound and rakeSniffSound.Parent and rakeSniffSound:IsDescendantOf(rake) then
+        return rakeSniffSound
+    end
+    rakeSniffSound = nil
+    -- Rescanning every frame is expensive; the sound tree rarely changes.
+    local now = os.clock()
+    if now < (hud.track.nextSniffScan or 0) then
+        return nil
+    end
+    hud.track.nextSniffScan = now + 2
+    local fallback = nil
+    for _, descendant in ipairs(rake:GetDescendants()) do
+        if descendant:IsA("Sound") and string.find(string.lower(descendant.Name), "sniff", 1, true) then
+            if string.find(string.lower(descendant.Name), "rake", 1, true) then
+                rakeSniffSound = descendant
+                return descendant
+            end
+            fallback = fallback or descendant
+        end
+    end
+    rakeSniffSound = fallback
+    return fallback
+end
+
+local function rakeIsSniffing(rake)
+    local now = os.clock()
+    local sound = getRakeSniffSound(rake)
+    if sound and sound.Playing then
+        rakeSniffUntil = now + 1.5
+        return true
+    end
+    if now < rakeSniffUntil then
+        return true
+    end
+
+    -- Fallback: some sessions play a sniff animation without the sound.
+    local humanoid = rake:FindFirstChildOfClass("Humanoid")
+    local animator = humanoid and humanoid:FindFirstChildOfClass("Animator")
+    local tracks
+    if animator then
+        local ok, result = pcall(function()
+            return animator:GetPlayingAnimationTracks()
+        end)
+        if ok then
+            tracks = result
+        end
+    end
+    if not tracks and humanoid then
+        local ok, result = pcall(function()
+            return humanoid:GetPlayingAnimationTracks()
+        end)
+        if ok then
+            tracks = result
+        end
+    end
+    if tracks then
+        for _, track in ipairs(tracks) do
+            if string.find(string.lower(track.Name or ""), "sniff", 1, true) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+-- One shared state reader for both the Rake ESP and the Rake HUD tracker, so
+-- the bracket name and the tracker always agree.
+function hud.getState(rake)
+    local result = {
+        dead = false,
+        inactive = false,
+        blood = false,
+        sniff = false,
+        enraged = false,
+        targetName = nil,
+        targetIsMe = false,
+        state = "WANDER",
+    }
+    if not (rake and rake:IsA("Model")) then
+        return result
+    end
+    local now = os.clock()
+    local dead = rake:FindFirstChild("Dead")
+    local inactive = rake:FindFirstChild("Inactive")
+    local blood = rake:FindFirstChild("BloodHourMode")
+    result.dead = dead ~= nil and dead:IsA("BoolValue") and dead.Value == true
+    result.inactive = inactive ~= nil and inactive:IsA("BoolValue") and inactive.Value == true
+    result.blood = blood ~= nil and blood:IsA("BoolValue") and blood.Value == true
+    result.sniff = rakeIsSniffing(rake)
+    if hud.hasEnraged then
+        result.enraged = hud.hasEnraged(rake, now)
+    end
+
+    -- Enrage percentage. Prefer a real value exposed by the game; otherwise
+    -- fall back to the playback progress of the enraged sound.
+    result.enragePercent = hud.track and hud.track.enragedProgress or 0
+    for _, candidate in ipairs({ "Enrage", "Enraged", "Rage", "RageVal", "EnrageVal", "EnragePercent" }) do
+        local raw = rake:GetAttribute(candidate)
+        if raw == nil then
+            local child = rake:FindFirstChild(candidate)
+            if child and child:IsA("ValueBase") then
+                raw = child.Value
+            end
+        end
+        if type(raw) == "boolean" then
+            result.enragePercent = raw and 100 or 0
+            break
+        elseif type(raw) == "number" then
+            result.enragePercent = raw <= 1 and raw * 100 or raw
+            break
+        end
+    end
+    result.enragePercent = math.clamp(result.enragePercent or 0, 0, 100)
+
+    local character, root = getRoot()
+    local targetVal = rake:FindFirstChild("TargetVal")
+    local value = nil
+    if targetVal and targetVal:IsA("ObjectValue") then
+        value = targetVal.Value
+    end
+    if value and value ~= rake and not value:IsDescendantOf(rake) then
+        local flare = string.find(string.lower(value.Name), "flare", 1, true) ~= nil
+        local current = value.Parent
+        local depth = 0
+        while not flare and current and current ~= Workspace and depth < 6 do
+            flare = string.find(string.lower(current.Name), "flare", 1, true) ~= nil
+            current = current.Parent
+            depth = depth + 1
+        end
+        result.targetName = flare and "FLARE" or resolveTargetName(value)
+        if character and (value == character
+            or value == root
+            or value:IsDescendantOf(character)
+            or (value:IsA("Player") and value == LP)) then
+            result.targetIsMe = true
+        end
+    end
+
+    if result.dead then
+        result.state = "DEAD"
+    elseif result.inactive then
+        result.state = "INACTIVE"
+    elseif result.blood then
+        result.state = "BLOOD HOUR"
+    elseif result.enraged then
+        result.state = "ENRAGED"
+    elseif result.targetIsMe then
+        result.state = "HUNTING YOU"
+    elseif result.targetName then
+        result.state = "CHASE"
+    elseif result.sniff then
+        result.state = "SNIFF"
+    else
+        result.state = "WANDER"
+    end
+    return result
+end
+
+local function updateRakeESP()
+    local keep = {}
+
+    if CONFIG.EspRake then
+        local rake = Workspace:FindFirstChild("Rake")
+        if not (rake and rake:IsA("Model")) then
+            local filter = Workspace:FindFirstChild("Filter")
+            rake = filter and filter:FindFirstChild("Rake")
+        end
+        if rake and rake:IsA("Model") then
+            keep["rake"] = true
+            local entry = esp["rake"]
+            if not entry or entry.target ~= rake then
+                removeEntry("rake")
+                entry = { kind = "rake", target = rake }
+                rakeSniffSound = nil
+                rakeSniffUntil = 0
+                esp["rake"] = entry
+            end
+
+            if not entry.highlight or entry.highlight.Parent == nil then
+                entry.highlight = addHighlight(rake, C.rake)
+            elseif entry.highlight.Adornee ~= rake then
+                entry.highlight.Adornee = rake
+            end
+            entry.highlight.Enabled = CONFIG.EspRake_Light
+
+            -- Parts can stream in after the Rake model spawns. Resolve the
+            -- billboard adornee every update instead of only on first sight,
+            -- otherwise the ESP silently never appears on late spawns.
+            local head = rake:FindFirstChild("Head")
+                or rake:FindFirstChild("HumanoidRootPart")
+                or rake:FindFirstChildWhichIsA("BasePart", true)
+            if head then
+                if not entry.billboard or entry.billboard.Parent == nil then
+                    entry.billboard = makeBillboard(head, 2.8, 260, 40)
+                    entry.title = makeText(entry.billboard, "RAKE", C.rake, 13, 0, 18, true)
+                    entry.detail = makeText(entry.billboard, "", Color3.fromRGB(255, 175, 175), 10, 18, 16, true)
+                else
+                    local adornee = resolveAdornee(head)
+                    if entry.billboard.Adornee ~= adornee then
+                        entry.billboard.Adornee = adornee
+                    end
+                end
+            end
+
+            if entry.title and entry.detail then
+                local root = rake:FindFirstChild("HumanoidRootPart")
+                local humanoid = rake:FindFirstChildOfClass("Humanoid")
+                local state = ""
+                local dead = rake:FindFirstChild("Dead")
+                local blood = rake:FindFirstChild("BloodHourMode")
+                local inactive = rake:FindFirstChild("Inactive")
+                if dead and dead.Value then
+                    state = "DEAD"
+                elseif blood and blood.Value then
+                    state = "BLOOD HOUR"
+                elseif inactive and inactive.Value then
+                    state = "INACTIVE"
+                end
+
+                local lines = {}
+                if CONFIG.EspRake_HP and humanoid then
+                    table.insert(lines, "HP " .. math.floor(humanoid.Health) .. "/" .. math.floor(humanoid.MaxHealth))
+                end
+                if CONFIG.EspRake_Distance and root then
+                    table.insert(lines, formatDistance(root.Position))
+                end
+                if state ~= "" then
+                    table.insert(lines, state)
+                end
+
+                local title = "RAKE"
+                local info = hud.getState(rake)
+                local isDead = info.dead
+                local isInactive = info.inactive
+                if CONFIG.EspRake_Target and not isDead and not isInactive then
+                    local label
+                    if info.targetIsMe then
+                        label = "HUNTING YOU"
+                    elseif info.targetName and info.targetName ~= "" then
+                        label = info.targetName
+                    elseif info.enraged then
+                        label = "ENRAGED"
+                    elseif info.blood then
+                        label = "BLOOD HOUR"
+                    elseif info.sniff then
+                        label = "SNIFF"
+                    else
+                        label = "WANDER"
+                    end
+                    title = "RAKE [" .. escapeRichText(label) .. "]"
+                end
+                if info.enraged and CONFIG.RakeTracker_Enrage then
+                    table.insert(lines, string.format("ENRAGE %d%%", math.floor(info.enragePercent or 0)))
+                end
+
+                renderBillboardLines(entry, title, C.rake, lines, 260)
+            end
+        end
+    end
+
+    prune("rake", keep)
+end
+
+----------------------------------------------------------------
+-- Rake Tracker HUD
+----------------------------------------------------------------
+
+hud.track = {
+    lastPos = nil,
+    lastTime = 0,
+    speed = 0,
+    lastTarget = false,
+    lastSniff = false,
+    lastBlood = false,
+    nextAlert = 0,
+    nextSniffAlert = 0,
+    nextEnragedCheck = 0,
+    enragedCached = false,
+    enragedRake = nil,
+    enragedSounds = {},
+    tracer = nil,
+}
+
+function hud.hasEnraged(rake, now)
+    if now < hud.track.nextEnragedCheck then
+        return hud.track.enragedCached
+    end
+    hud.track.nextEnragedCheck = now + 0.25
+    if hud.track.enragedRake ~= rake or now >= (hud.track.nextEnragedRescan or 0) then
+        hud.track.enragedRake = rake
+        hud.track.nextEnragedRescan = now + 5
+        hud.track.enragedSounds = {}
+        for _, descendant in ipairs(rake:GetDescendants()) do
+            if descendant:IsA("Sound")
+                and string.find(string.lower(descendant.Name), "enraged", 1, true) then
+                table.insert(hud.track.enragedSounds, descendant)
+            end
+        end
+    end
+    local playing = false
+    local progress = 0
+    for _, sound in ipairs(hud.track.enragedSounds) do
+        if sound.Parent and sound.Playing then
+            playing = true
+            local length = tonumber(sound.TimeLength) or 0
+            local position = tonumber(sound.TimePosition) or 0
+            if length > 0 then
+                progress = math.max(progress, math.clamp(position / length, 0, 1) * 100)
+            end
+        end
+    end
+    hud.track.enragedProgress = progress
+    hud.track.enragedCached = playing
+    return playing
+end
+
+function hud.hideTracer()
+    if hud.track.tracer then
+        hud.track.tracer.Transparency = 1
+    end
+end
+
+function hud.updateRake()
+    if not CONFIG.RakeTracker then
+        if hud.rake.frame.Visible then
+            hud.rake.frame.Visible = false
+            hud.layout()
+        end
+        hud.hideTracer()
+        hud.track.lastPos = nil
+        return
+    end
+    if not hud.rake.frame.Visible then
+        hud.rake.frame.Visible = true
+        hud.layout()
+    end
+
+    local rake = Workspace:FindFirstChild("Rake")
+    if not (rake and rake:IsA("Model")) then
+        local filter = Workspace:FindFirstChild("Filter")
+        rake = filter and filter:FindFirstChild("Rake")
+    end
+    local character, root = getRoot()
+
+    if not (rake and rake:IsA("Model") and root) then
+        if hud.rake.lastText ~= "NO RAKE" then
+            hud.rake.lastText = "NO RAKE"
+            hud.rake.value.Text = "NO RAKE"
+            hud.rake.value.TextColor3 = C.subtext
+        end
+        hud.rake.bar.Size = UDim2.fromScale(0, 1)
+        hud.hideTracer()
+        hud.track.lastPos = nil
+        hud.track.speed = 0
+        return
+    end
+
+    local rakeRoot = rake:FindFirstChild("HumanoidRootPart")
+        or rake:FindFirstChildWhichIsA("BasePart", true)
+    local rakeHumanoid = rake:FindFirstChildOfClass("Humanoid")
+    local now = os.clock()
+
+    -- Measure the Rake's real speed from its position changes.
+    if rakeRoot then
+        if not hud.track.lastPos then
+            hud.track.lastPos = rakeRoot.Position
+            hud.track.lastTime = now
+        elseif now - hud.track.lastTime > 0.1 then
+            local dt = now - hud.track.lastTime
+            local measured = (rakeRoot.Position - hud.track.lastPos).Magnitude / dt
+            hud.track.speed = hud.track.speed + (measured - hud.track.speed) * math.clamp(dt * 3, 0, 1)
+            hud.track.lastPos = rakeRoot.Position
+            hud.track.lastTime = now
+        end
+    end
+
+    local info = hud.getState(rake)
+    local isDead = info.dead
+    local isInactive = info.inactive
+    local isBlood = info.blood
+    local isSniff = info.sniff
+    local targetName = info.targetName
+    local targetIsMe = info.targetIsMe
+    local state = info.state
+
+    local parts = { state }
+    local distance = rakeRoot and (rakeRoot.Position - root.Position).Magnitude or nil
+    if distance then
+        table.insert(parts, string.format("%.0fm", distance))
+    end
+    if CONFIG.RakeTracker_Speed and hud.track.speed > 0.5 then
+        table.insert(parts, string.format("%.1f/s", hud.track.speed))
+        if distance then
+            local eta = distance / hud.track.speed
+            if eta < 120 then
+                table.insert(parts, string.format("ETA %ds", math.floor(eta)))
+            end
+        end
+    end
+    if CONFIG.RakeTracker_Target and targetName and not targetIsMe then
+        table.insert(parts, targetName)
+    end
+    if CONFIG.RakeTracker_Blood and isBlood then
+        table.insert(parts, "RUN")
+    end
+    if CONFIG.RakeTracker_Enrage and (info.enraged or (info.enragePercent or 0) > 0) then
+        table.insert(parts, string.format("ENRAGE %d%%", math.floor(info.enragePercent or 0)))
+    end
+
+    local arrow = ""
+    if rakeRoot then
+        local direction = rakeRoot.Position - root.Position
+        local look = root.CFrame.LookVector
+        local angle = math.atan2(direction.X, direction.Z)
+            - math.atan2(look.X, look.Z)
+        angle = (angle + math.pi) % (2 * math.pi) - math.pi
+        local arrows = { "↑", "↗", "→", "↘", "↓", "↙", "←", "↖" }
+        local index = math.floor((angle / (2 * math.pi)) * 8 + 0.5) % 8 + 1
+        arrow = arrows[index] .. " "
+    end
+
+    local text = arrow .. table.concat(parts, "  •  ")
+    if text ~= hud.rake.lastText then
+        hud.rake.lastText = text
+        hud.rake.value.Text = text
+        if targetIsMe then
+            hud.rake.value.TextColor3 = C.bad
+        elseif isBlood then
+            hud.rake.value.TextColor3 = C.rake
+        elseif isDead or isInactive then
+            hud.rake.value.TextColor3 = C.subtext
+        else
+            hud.rake.value.TextColor3 = C.text
+        end
+    end
+
+    local ratio = 0
+    if rakeHumanoid and rakeHumanoid.MaxHealth > 0 then
+        ratio = math.clamp(rakeHumanoid.Health / rakeHumanoid.MaxHealth, 0, 1)
+    end
+    hud.rake.bar.Size = UDim2.fromScale(ratio, 1)
+    hud.rake.bar.BackgroundColor3 = ratio > 0.5 and C.good
+        or (ratio > 0.2 and C.gold or C.bad)
+
+    if CONFIG.RakeTracker_Alerts then
+        if targetIsMe and not hud.track.lastTarget and now >= hud.track.nextAlert then
+            hud.track.nextAlert = now + 3
+            notify("RAKE", "The Rake is hunting you", C.rake)
+        end
+        if isSniff and not hud.track.lastSniff and now >= hud.track.nextSniffAlert then
+            hud.track.nextSniffAlert = now + 8
+            notify("RAKE", "The Rake is sniffing nearby", C.orange)
+        end
+        if isBlood and not hud.track.lastBlood then
+            notify("BLOOD HOUR", "Blood Hour has begun", C.rake)
+        end
+        if info.enraged and not hud.track.lastEnraged then
+            notify("RAKE", "The Rake is enraged", C.rake)
+        end
+    end
+    hud.track.lastTarget = targetIsMe
+    hud.track.lastSniff = isSniff
+    hud.track.lastBlood = isBlood
+    hud.track.lastEnraged = info.enraged
+
+    if CONFIG.RakeTracker_Tracer and rakeRoot then
+        if not hud.track.tracer or hud.track.tracer.Parent == nil then
+            hud.track.tracer = new("Part", {
+                Name = "StivaRakeTracer",
+                Anchored = true,
+                CanCollide = false,
+                CanTouch = false,
+                CanQuery = false,
+                CastShadow = false,
+                Material = Enum.Material.Neon,
+                Color = C.rake,
+                Transparency = 0.45,
+                Size = Vector3.new(0.08, 0.08, 1),
+            }, espFolder)
+        end
+        local from = root.Position
+        local to = rakeRoot.Position
+        local length = math.max((to - from).Magnitude, 0.1)
+        hud.track.tracer.Size = Vector3.new(0.08, 0.08, length)
+        hud.track.tracer.CFrame = CFrame.lookAt((from + to) / 2, to)
+        hud.track.tracer.Transparency = 0.45
+    else
+        hud.hideTracer()
+    end
+end
+
+----------------------------------------------------------------
+-- Flare Gun ESP
+----------------------------------------------------------------
+
+local function isInBasecamp(instance)
+    local current = instance
+    while current and current ~= Workspace do
+        local lower = string.lower(current.Name)
+        if string.find(lower, "basecamp", 1, true)
+            or string.find(lower, "base camp", 1, true)
+            or string.find(lower, "base_camp", 1, true)
+            or string.find(lower, "base-camp", 1, true) then
+            return true
+        end
+        current = current.Parent
+    end
+    return false
+end
+
+local function isPaperFlare(instance)
+    local current = instance
+    while current and current ~= Workspace do
+        local lower = string.lower(current.Name)
+        if string.find(lower, "clue", 1, true)
+            or string.find(lower, "paper", 1, true)
+            or string.find(lower, "poster", 1, true) then
+            return true
+        end
+        current = current.Parent
+    end
+    return false
+end
+
+local function isHeldByPlayer(instance)
+    for _, player in ipairs(Players:GetPlayers()) do
+        local character = player.Character
+        if character and instance:IsDescendantOf(character) then
+            return true
+        end
+    end
+    return false
+end
+
+local function hasFlareChild(instance)
+    for _, descendant in ipairs(instance:GetDescendants()) do
+        if string.find(string.lower(descendant.Name), "flare", 1, true) then
+            if descendant:IsA("Tool") or descendant:IsA("Model") or descendant:IsA("BasePart") then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local espState = { flareKnown = {}, flareScanReady = false }
+
+local function collectFlareTools()
+    local list = {}
+    local seen = {}
+
+    local function add(instance)
+        if seen[instance] then
+            return
+        end
+        if LP.Character and instance:IsDescendantOf(LP.Character) then
+            return
+        end
+        -- Basecamp has a FlareGunClue paper prop. It is not a real pickup, so
+        -- keep it out of the ESP and out of the spawn notification.
+        if isInBasecamp(instance) or isPaperFlare(instance) then
+            return
+        end
+        seen[instance] = true
+        table.insert(list, instance)
+    end
+
+    local ok, descendants = pcall(function()
+        return Workspace:GetDescendants()
+    end)
+    if not ok or not descendants then
+        return list
+    end
+
+    for _, descendant in ipairs(descendants) do
+        local name = string.lower(descendant.Name)
+        if string.find(name, "flare", 1, true) then
+            if descendant:IsA("Tool") then
+                add(descendant)
+            elseif (descendant:IsA("Model") or descendant:IsA("BasePart"))
+                and not descendant:FindFirstAncestorOfClass("Tool") then
+                if not hasFlareChild(descendant) then
+                    add(descendant)
+                end
+            end
+        end
+    end
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LP then
+            local character = player.Character
+            if character then
+                for _, child in ipairs(character:GetChildren()) do
+                    if child:IsA("Tool") and string.find(string.lower(child.Name), "flare", 1, true) then
+                        add(child)
+                    end
+                end
+            end
+        end
+    end
+
+    return list
+end
+
+local function updateFlareESP()
+    local keep = {}
+    local flares = collectFlareTools()
+
+    for tool in pairs(espState.flareKnown) do
+        if not tool.Parent then
+            espState.flareKnown[tool] = nil
+        end
+    end
+
+    local flareSet = {}
+    for _, tool in ipairs(flares) do
+        flareSet[tool] = true
+    end
+
+    -- Notify only for a new world pickup. A flare gun held by a player is not
+    -- a map spawn, so it is skipped here.
+    for _, tool in ipairs(flares) do
+        if not isHeldByPlayer(tool) then
+            local ancestor = tool.Parent
+            local covered = false
+            while ancestor and ancestor ~= Workspace do
+                if flareSet[ancestor] then
+                    covered = true
+                    break
+                end
+                ancestor = ancestor.Parent
+            end
+            if not covered and espState.flareScanReady and not espState.flareKnown[tool] then
+                notify("FLARE GUN SPAWNED", "Flare gun spawn in map", C.rake)
+            end
+        end
+        espState.flareKnown[tool] = true
+    end
+    espState.flareScanReady = true
+
+    if CONFIG.EspFlareGun then
+        for _, tool in ipairs(flares) do
+            local parent = tool.Parent
+            local inWorld = tool:IsDescendantOf(Workspace) or (parent and parent:IsA("Model"))
+            if inWorld then
+                keep[tool] = true
+                local entry = esp[tool]
+                if not entry or entry.target ~= tool then
+                    removeEntry(tool)
+                    entry = { kind = "flare", target = tool }
+                    entry.highlight = addHighlight(tool, C.rake)
+                    local adornee = tool:FindFirstChild("Handle") or tool
+                    entry.billboard = makeBillboard(adornee, 2.2, 220, 34)
+                    entry.title = makeText(entry.billboard, "FLARE GUN", C.rake, 12, 0, 18, true)
+                    entry.detail = makeText(entry.billboard, "", Color3.fromRGB(255, 175, 175), 10, 18, 16, true)
+                    esp[tool] = entry
+                end
+
+                entry.highlight.Enabled = CONFIG.EspFlareGun_Light
+
+                if entry.title and entry.detail then
+                    local adornee = entry.billboard.Adornee
+                    local position = adornee and pivotPosition(adornee)
+                    local lines = {}
+                    if CONFIG.EspFlareGun_Distance then
+                        table.insert(lines, formatDistance(position))
+                    end
+                    renderBillboardLines(entry, "FLARE GUN", C.rake, lines, 220)
+                end
+            end
+        end
+    end
+
+    prune("flare", keep)
+end
+
+----------------------------------------------------------------
+-- Trap helpers + ESP
+----------------------------------------------------------------
+
+local function trapPart(trap)
+    if not trap or not trap.Parent then
+        return nil
+    end
+    local hitbox = trap:FindFirstChild("HitBox")
+    if hitbox and hitbox:IsA("BasePart") then
+        return hitbox
+    end
+    return trap:FindFirstChildWhichIsA("BasePart", true)
+end
+
+espState.trapCache = {}
+espState.trapCacheNext = 0
+
+local function refreshTrapCache()
+    if os.clock() < espState.trapCacheNext then
+        return
+    end
+    espState.trapCacheNext = os.clock() + 0.8
+
+    local list = {}
+    local seen = {}
+
+    local function add(model)
+        if model and not seen[model] then
+            seen[model] = true
+            table.insert(list, model)
+        end
+    end
+
+    local function consider(descendant)
+        if descendant:IsA("Model") and not seen[descendant] then
+            local hitbox = descendant:FindFirstChild("HitBox")
+            local main = descendant:FindFirstChild("TrapMain")
+            local attr = descendant:GetAttribute("ServerSpawned")
+            local name = string.lower(descendant.Name)
+            if (hitbox and main)
+                or (hitbox and (attr ~= nil or string.find(name, "trap", 1, true))) then
+                add(descendant)
+            end
+        end
+    end
+
+    local debris = Workspace:FindFirstChild("Debris")
+    local folder = debris and debris:FindFirstChild("Traps")
+    if folder then
+        for _, child in ipairs(folder:GetChildren()) do
+            if child:IsA("Model") then
+                add(child)
+            end
+        end
+    end
+
+    -- Catch traps parented directly to Workspace or Filter before the
+    -- descendant scan cap can hide them.
+    for _, child in ipairs(Workspace:GetChildren()) do
+        consider(child)
+    end
+    local filter = Workspace:FindFirstChild("Filter")
+    if filter then
+        for _, child in ipairs(filter:GetChildren()) do
+            consider(child)
+        end
+    end
+
+    local ok, descendants = pcall(function()
+        return Workspace:GetDescendants()
+    end)
+    if ok and descendants then
+        local scanned = 0
+        for _, descendant in ipairs(descendants) do
+            scanned = scanned + 1
+            if scanned > 8000 then
+                break
+            end
+            consider(descendant)
+        end
+    end
+
+    espState.trapCache = list
+end
+
+local function getTraps()
+    refreshTrapCache()
+    return espState.trapCache
+end
+
+local function updateTrapESP()
+    local keep = {}
+    local traps = getTraps()
+
+    if CONFIG.EspTrap then
+        for _, trap in ipairs(traps) do
+            local part = trapPart(trap)
+            if part then
+                keep[trap] = true
+                local isMap = trap:GetAttribute("ServerSpawned") == true
+                local color = isMap and C.mapTrap or C.playerTrap
+                local entry = esp[trap]
+                if not entry or entry.target ~= trap then
+                    removeEntry(trap)
+                    entry = { kind = "trap", target = trap, map = isMap }
+                    entry.highlight = addHighlight(trap, color)
+                    entry.billboard = makeBillboard(part, 2.0, 210, 36)
+                    entry.title = makeText(entry.billboard, "TRAP", color, 12, 0, 18, true)
+                    entry.detail = makeText(entry.billboard, "", Color3.fromRGB(230, 230, 235), 10, 18, 16, true)
+                    esp[trap] = entry
+                end
+
+                entry.map = isMap
+                entry.highlight.Enabled = CONFIG.EspTrap_Light
+                entry.highlight.FillColor = color
+                entry.highlight.OutlineColor = color
+                entry.detail.TextColor3 = color
+
+                local lines = { isMap and "MAP TRAP" or "PLAYER TRAP" }
+                if CONFIG.EspTrap_Distance then
+                    local position = pivotPosition(part)
+                    table.insert(lines, formatDistance(position))
+                end
+                renderBillboardLines(entry, "TRAP", color, lines, 210)
+            end
+        end
+    end
+
+    prune("trap", keep)
+end
+
+----------------------------------------------------------------
+-- Scrap ESP
+----------------------------------------------------------------
+
+espState.scrapCache = {}
+espState.scrapCacheNext = 0
+
+local function refreshScrapCache()
+    if os.clock() < espState.scrapCacheNext then
+        return
+    end
+    espState.scrapCacheNext = os.clock() + 0.55
+
+    local list = {}
+    local filter = Workspace:FindFirstChild("Filter")
+    if not filter then
+        espState.scrapCache = list
+        return
+    end
+
+    local ok, descendants = pcall(function()
+        return filter:GetDescendants()
+    end)
+    if not ok or not descendants then
+        espState.scrapCache = list
+        return
+    end
+
+    local seen = {}
+    for _, descendant in ipairs(descendants) do
+        if descendant:IsA("Model") and not seen[descendant] then
+            local levelValue = descendant:FindFirstChild("LevelVal")
+            local pointsValue = descendant:FindFirstChild("PointsVal")
+            if levelValue and pointsValue then
+                local part = descendant:FindFirstChild("Scrap")
+                    or descendant:FindFirstChildWhichIsA("BasePart", true)
+                if part then
+                    seen[descendant] = true
+                    table.insert(list, {
+                        model = descendant,
+                        part = part,
+                        level = tonumber(levelValue.Value) or 0,
+                        points = tonumber(pointsValue.Value) or 0,
+                    })
+                end
+            end
+        end
+    end
+
+    espState.scrapCache = list
+end
+
+local function updateScrapESP()
+    local keep = {}
+
+    if CONFIG.EspScrap then
+        refreshScrapCache()
+        for _, data in ipairs(espState.scrapCache) do
+            local model = data.model
+            local part = data.part
+            if model.Parent and part.Parent then
+                keep[model] = true
+                local entry = esp[model]
+                if not entry or entry.target ~= model or entry.part ~= part then
+                    removeEntry(model)
+                    entry = {
+                        kind = "scrap",
+                        target = model,
+                        part = part,
+                    }
+                    entry.highlight = addHighlight(part, C.scrap)
+                    entry.billboard = makeBillboard(part, 1.8, 230, 40)
+                    entry.title = makeText(entry.billboard, "SCRAP", C.scrap, 12, 0, 18, true)
+                    entry.detail = makeText(entry.billboard, "", Color3.fromRGB(255, 240, 170), 10, 18, 16, true)
+                    esp[model] = entry
+                end
+
+                entry.highlight.Enabled = CONFIG.EspScrap_Light
+
+                local lines = {}
+                if CONFIG.EspScrap_Level then
+                    table.insert(lines, "Level " .. data.level)
+                end
+                if CONFIG.EspScrap_Points then
+                    table.insert(lines, "Points " .. data.points)
+                end
+                if CONFIG.EspScrap_Distance then
+                    local position = pivotPosition(part)
+                    table.insert(lines, formatDistance(position))
+                end
+                renderBillboardLines(entry, "SCRAP", C.scrap, lines, 230)
+            end
+        end
+    end
+
+    prune("scrap", keep)
+end
+
+----------------------------------------------------------------
+-- Supplybox ESP
+----------------------------------------------------------------
+
+espState.supplyCache = {}
+espState.supplyCacheNext = 0
+espState.supplyIconCache = {}
+
+local function findToolIcon(name)
+    local cached = espState.supplyIconCache[name]
+    if cached and cached.texture ~= "" then
+        return cached.texture
+    end
+    if cached and os.clock() - cached.time < 5 then
+        return ""
+    end
+
+    local texture = ""
+    local sources = {}
+    local backpack = LP:FindFirstChildOfClass("Backpack")
+    if backpack then
+        table.insert(sources, backpack)
+    end
+    if LP.Character then
+        table.insert(sources, LP.Character)
+    end
+    table.insert(sources, ReplicatedStorage)
+    table.insert(sources, Workspace)
+
+    for _, source in ipairs(sources) do
+        local tool = source:FindFirstChild(name, true)
+        if tool and tool:IsA("Tool") then
+            local id = tool.TextureId
+            if type(id) == "string" and id ~= "" then
+                texture = id
+                break
+            end
+        end
+    end
+
+    espState.supplyIconCache[name] = { texture = texture, time = os.clock() }
+    return texture
+end
+
+local function collectCrate(crate, list, seen)
+    if not (crate and crate:IsA("Model")) or seen[crate] then
+        return
+    end
+    local items = crate:FindFirstChild("Items_Folder", true)
+    if not items then
+        return
+    end
+    local part = crate:FindFirstChildWhichIsA("BasePart", true)
+    if not part then
+        return
+    end
+    seen[crate] = true
+    local tools = {}
+    local opened = 0
+    local total = 0
+    for _, item in ipairs(items:GetChildren()) do
+        total = total + 1
+        table.insert(tools, item.Name)
+        -- The game marks a looted item with Value = true.
+        if item:IsA("BoolValue") and item.Value then
+            opened = opened + 1
+        end
+    end
+    table.insert(list, {
+        model = crate,
+        part = part,
+        tools = tools,
+        opened = opened,
+        total = total,
+    })
+end
+
+local function refreshSupplyCache()
+    if os.clock() < espState.supplyCacheNext then
+        return
+    end
+    espState.supplyCacheNext = os.clock() + 0.6
+
+    local list = {}
+    local seen = {}
+    local debris = Workspace:FindFirstChild("Debris")
+
+    local folder = debris and debris:FindFirstChild("SupplyCrates")
+    if not folder then
+        folder = Workspace:FindFirstChild("SupplyCrates")
+    end
+    if folder then
+        for _, crate in ipairs(folder:GetChildren()) do
+            collectCrate(crate, list, seen)
+        end
+    end
+
+    -- Keep tracking crates that are still dropping before they reach the
+    -- SupplyCrates folder.
+    if debris then
+        for _, crate in ipairs(debris:GetChildren()) do
+            collectCrate(crate, list, seen)
+        end
+    end
+
+    espState.supplyCache = list
+end
+
+local function toolGlyph(name)
+    local lower = string.lower(name)
+    if string.find(lower, "stun", 1, true) then
+        return "⚡"
+    end
+    if string.find(lower, "flash", 1, true)
+        or string.find(lower, "lantern", 1, true)
+        or string.find(lower, "light", 1, true) then
+        return "🔦"
+    end
+    if string.find(lower, "compass", 1, true) then
+        return "🧭"
+    end
+    if string.find(lower, "flare", 1, true) then
+        return "🔥"
+    end
+    if string.find(lower, "radio", 1, true) or string.find(lower, "walkie", 1, true) then
+        return "📻"
+    end
+    if string.find(lower, "volt", 1, true) then
+        return "🔋"
+    end
+    return "🔧"
+end
+
+local function buildSupplyRows(entry, data)
+    if entry.container then
+        entry.container:Destroy()
+        entry.container = nil
+    end
+
+    local tools = data.tools
+    local showTools = CONFIG.EspSupplybox_Tools
+    local showDistance = CONFIG.EspSupplybox_Distance
+
+    local chipsWidth = 0
+    if showTools then
+        for index, toolName in ipairs(tools) do
+            if index > 1 then
+                chipsWidth = chipsWidth + 6
+            end
+            chipsWidth = chipsWidth + 18 + #toolName * 6
+        end
+    end
+    local width = math.max(250, chipsWidth + 24)
+
+    local rowCount = 1
+    if showTools and #tools > 0 then
+        rowCount = rowCount + 1
+    end
+    if showDistance then
+        rowCount = rowCount + 1
+    end
+    entry.billboard.Size = UDim2.fromOffset(width, rowCount * 16 + 8)
+
+    local container = new("Frame", {
+        Size = UDim2.fromScale(1, 1),
+        BackgroundTransparency = 1,
+    }, entry.billboard)
+    new("UIListLayout", {
+        Padding = UDim.new(0, 1),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+        HorizontalAlignment = Enum.HorizontalAlignment.Center,
+    }, container)
+    entry.container = container
+
+    local order = 1
+    if showTools and #tools > 0 then
+        local toolsRow = new("Frame", {
+            Size = UDim2.new(1, 0, 0, 16),
+            BackgroundTransparency = 1,
+            LayoutOrder = order,
+        }, container)
+        order = order + 1
+        new("UIListLayout", {
+            FillDirection = Enum.FillDirection.Horizontal,
+            Padding = UDim.new(0, 6),
+            SortOrder = Enum.SortOrder.LayoutOrder,
+            HorizontalAlignment = Enum.HorizontalAlignment.Center,
+            VerticalAlignment = Enum.VerticalAlignment.Center,
+        }, toolsRow)
+
+        for index, toolName in ipairs(tools) do
+            local chip = new("Frame", {
+                Size = UDim2.fromOffset(18 + #toolName * 6, 16),
+                BackgroundTransparency = 1,
+                LayoutOrder = index,
+            }, toolsRow)
+
+            local texture = findToolIcon(toolName)
+            if texture ~= "" then
+                new("ImageLabel", {
+                    Image = texture,
+                    BackgroundTransparency = 1,
+                    Size = UDim2.fromOffset(13, 13),
+                    Position = UDim2.fromOffset(0, 1),
+                }, chip)
+            else
+                new("TextLabel", {
+                    Text = toolGlyph(toolName),
+                    Font = FONT_BOLD,
+                    TextSize = 11,
+                    TextColor3 = Color3.fromRGB(255, 224, 170),
+                    BackgroundTransparency = 1,
+                    Size = UDim2.fromOffset(14, 16),
+                    TextXAlignment = Enum.TextXAlignment.Left,
+                }, chip)
+            end
+
+            new("TextLabel", {
+                Text = toolName,
+                Font = FONT_BOLD,
+                TextSize = 10,
+                TextColor3 = Color3.fromRGB(255, 224, 170),
+                TextStrokeTransparency = 0.3,
+                TextStrokeColor3 = Color3.new(0, 0, 0),
+                BackgroundTransparency = 1,
+                TextXAlignment = Enum.TextXAlignment.Left,
+                Position = UDim2.fromOffset(16, 0),
+                Size = UDim2.new(1, -16, 1, 0),
+            }, chip)
+        end
+    end
+
+    entry.titleLabel = new("TextLabel", {
+        Text = "SUPPLYBOX",
+        Font = FONT_BOLD,
+        TextSize = 12,
+        TextColor3 = C.orange,
+        TextStrokeTransparency = 0.25,
+        TextStrokeColor3 = Color3.new(0, 0, 0),
+        BackgroundTransparency = 1,
+        Size = UDim2.new(1, 0, 0, 16),
+        LayoutOrder = order,
+    }, container)
+    order = order + 1
+
+    if showDistance then
+        entry.distanceLabel = new("TextLabel", {
+            Text = "",
+            Font = FONT_BOLD,
+            TextSize = 10,
+            TextColor3 = Color3.fromRGB(255, 240, 210),
+            TextStrokeTransparency = 0.3,
+            TextStrokeColor3 = Color3.new(0, 0, 0),
+            BackgroundTransparency = 1,
+            Size = UDim2.new(1, 0, 0, 16),
+            LayoutOrder = order,
+        }, container)
+    else
+        entry.distanceLabel = nil
+    end
+end
+
+local function findBarIn(instance)
+    if not instance then
+        return nil
+    end
+    local ok, descendants = pcall(function()
+        return instance:GetDescendants()
+    end)
+    if not ok or not descendants then
+        return nil
+    end
+    for _, descendant in ipairs(descendants) do
+        if descendant:IsA("GuiObject") then
+            local name = string.lower(descendant.Name)
+            if name == "bar" or name == "fill" or name == "progress" or name == "progressbar" then
+                return descendant
+            end
+        end
+    end
+end
+
+local function findSupplyBar(crate)
+    local bar = findBarIn(crate)
+    if bar then
+        return bar
+    end
+    for _, child in ipairs(PG:GetChildren()) do
+        local lower = string.lower(child.Name)
+        if string.find(lower, "supply", 1, true)
+            or string.find(lower, "crate", 1, true)
+            or string.find(lower, "box", 1, true) then
+            bar = findBarIn(child)
+            if bar then
+                return bar
+            end
+        end
+    end
+end
+
+local function updateSupplyboxESP()
+    local keep = {}
+    local color = C.orange
+
+    if CONFIG.EspSupplybox then
+        refreshSupplyCache()
+        for _, data in ipairs(espState.supplyCache) do
+            local model = data.model
+            local part = data.part
+            if model.Parent and part.Parent then
+                keep[model] = true
+                local entry = esp[model]
+                if not entry or entry.target ~= model then
+                    removeEntry(model)
+                    entry = {
+                        kind = "supplybox",
+                        target = model,
+                        part = part,
+                    }
+                    entry.highlight = addHighlight(model, color)
+                    entry.billboard = makeBillboard(part, 2.4, 250, 40)
+                    esp[model] = entry
+                end
+
+                if entry.part ~= part and part.Parent then
+                    entry.part = part
+                    entry.billboard.Adornee = resolveAdornee(part)
+                end
+
+                entry.highlight.Enabled = CONFIG.EspSupplybox_Light
+
+                entry.seenTotal = math.max(entry.seenTotal or 0, data.total)
+                entry.openedTotal = math.max(data.opened, entry.seenTotal - data.total)
+
+                local signature = table.concat(data.tools, "|")
+                    .. (CONFIG.EspSupplybox_Tools and "T" or "t")
+                    .. (CONFIG.EspSupplybox_Distance and "D" or "d")
+                if entry.signature ~= signature then
+                    entry.signature = signature
+                    buildSupplyRows(entry, data)
+                end
+
+                -- Follow the crate's own opening bar when it exists.
+                local bar = entry.bar
+                if not (bar and bar.Parent) then
+                    bar = nil
+                    entry.bar = nil
+                    if os.clock() >= (entry.barNext or 0) then
+                        entry.barNext = os.clock() + 0.5
+                        bar = findSupplyBar(model)
+                        entry.bar = bar
+                    end
+                end
+
+                local percent
+                local isOpen = false
+                if bar then
+                    local fill = bar.Size.X.Scale
+                    if fill <= 0 then
+                        fill = bar.Size.Y.Scale
+                    end
+                    fill = math.clamp(fill, 0, 1)
+                    percent = math.floor(fill * 100 + 0.5)
+                    if fill >= 0.995 then
+                        entry.barFull = true
+                    end
+                else
+                    percent = 0
+                    if entry.seenTotal and entry.seenTotal > 0 then
+                        local openedTotal = math.max(entry.openedTotal or 0, 0)
+                        percent = math.floor(openedTotal / entry.seenTotal * 100 + 0.5)
+                        isOpen = openedTotal >= entry.seenTotal
+                    end
+                end
+
+                if entry.barFull then
+                    percent = 100
+                    isOpen = true
+                end
+
+                if entry.titleLabel then
+                    entry.titleLabel.Text = "SUPPLYBOX  " .. (isOpen and "OPEN" or (percent .. "%"))
+                end
+
+                if entry.distanceLabel then
+                    entry.distanceLabel.Text = formatDistance(pivotPosition(part))
+                end
+            end
+        end
+    end
+
+    prune("supplybox", keep)
+end
+
+----------------------------------------------------------------
+-- Anti Trap
+----------------------------------------------------------------
+
+local getStaminaStateRef
+
+local antiTrap = {
+    connections = {},
+    attributeConnections = {},
+    listenerFunctions = {},
+    nextScan = 0,
+    nextRelease = 0,
+    neutralizing = false,
+    walkSpeed = 0,
+    contactAt = 0,
+    trappedSince = 0,
+    guardUntil = 0,
+    releaseUntil = 0,
+    healthGuardUntil = 0,
+}
+
+local function getConnectionsOf(signal)
+    local fn = rawget(getgenv(), "getconnections") or rawget(getfenv(), "getconnections")
+    if type(fn) ~= "function" then
+        return {}
+    end
+    local ok, list = pcall(fn, signal)
+    if ok and type(list) == "table" then
+        return list
+    end
+    return {}
+end
+
+local function setConnectionEnabled(connection, enabled)
+    pcall(function()
+        if connection.Enabled ~= enabled then
+            connection.Enabled = enabled
+        end
+    end)
+    pcall(function()
+        if enabled then
+            if connection.Enable then
+                connection:Enable()
+            end
+        elseif connection.Disable then
+            connection:Disable()
+        end
+    end)
+end
+
+local function isTrapCallback(callback)
+    if type(callback) ~= "function" then
+        return false
+    end
+    local ok, env = pcall(getfenv, callback)
+    if ok and type(env) == "table" and env.script then
+        local name = string.lower(env.script.Name)
+        if name == "traps" or string.find(name, "traps", 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function trapEscapeWindow()
+    if antiTrap.trappedSince <= 0 then
+        return false
+    end
+    local age = os.clock() - antiTrap.trappedSince
+    return age >= 0.6 and age < 2.5
+end
+
+-- The trap module only asks the server to release the player after its
+-- escape bar reaches 100. If the server ignores our early release, finish
+-- that bar for the player instead of leaving them stuck in the trap.
+local function forceTrapEscape()
+    for _, connection in ipairs(getConnectionsOf(RunService.Heartbeat)) do
+        local callback = connection.Function
+        if isTrapCallback(callback) then
+            for index = 1, 25 do
+                local ok, name, value = pcall(debug.getupvalue, callback, index)
+                if not ok or name == nil then
+                    break
+                end
+                if type(value) == "number" and value >= 0 and value < 100 then
+                    pcall(debug.setupvalue, callback, index, 100)
+                    break
+                end
+            end
+        end
+    end
+end
+
+local function fireTrapRelease(urgent)
+    local now = os.clock()
+    if now < antiTrap.nextRelease then
+        return
+    end
+    -- Retry fast while the trap state is still active; back off to a slower
+    -- cadence for the short window after contact.
+    antiTrap.nextRelease = now + (urgent and 0.25 or 0.6)
+    if not antiTrap.releaseEvent or not antiTrap.releaseEvent.Parent then
+        antiTrap.releaseEvent = ReplicatedStorage:FindFirstChild("TRP_Event")
+    end
+    if antiTrap.releaseEvent then
+        pcall(function()
+            antiTrap.releaseEvent:FireServer(true)
+        end)
+    end
+end
+
+local function neutralizeTrap(humanoid, keepTrapState)
+    if antiTrap.neutralizing or not humanoid or humanoid.Parent == nil then
+        return
+    end
+    antiTrap.neutralizing = true
+    local now = os.clock()
+    antiTrap.guardUntil = math.max(antiTrap.guardUntil, now + 2)
+    antiTrap.releaseUntil = math.max(antiTrap.releaseUntil, now + 1.5)
+    antiTrap.healthGuardUntil = math.max(antiTrap.healthGuardUntil, now + 2)
+    pcall(function()
+        if humanoid:GetAttribute("iTRPED") ~= false then
+            humanoid:SetAttribute("iTRPED", false)
+        end
+        if not keepTrapState then
+            if humanoid:GetAttribute("iTRPED3") ~= false then
+                humanoid:SetAttribute("iTRPED3", false)
+            end
+            if humanoid:GetAttribute("TrapRelease") ~= true then
+                humanoid:SetAttribute("TrapRelease", true)
+            end
+        end
+        if humanoid:GetAttribute("TrapPos") ~= nil then
+            humanoid:SetAttribute("TrapPos", nil)
+        end
+    end)
+    antiTrap.neutralizing = false
+    if not keepTrapState then
+        fireTrapRelease(true)
+    end
+end
+
+function antiTrap.restore()
+    for connection in pairs(antiTrap.connections) do
+        setConnectionEnabled(connection, true)
+    end
+    antiTrap.connections = {}
+    for connection in pairs(antiTrap.attributeConnections) do
+        pcall(function()
+            connection:Disconnect()
+        end)
+    end
+    antiTrap.attributeConnections = {}
+    antiTrap.listenerFunctions = {}
+    antiTrap.listenerCharacter = nil
+    antiTrap.nextScan = 0
+    antiTrap.nextRelease = 0
+    antiTrap.neutralizing = false
+    antiTrap.contactAt = 0
+    antiTrap.trappedSince = 0
+    antiTrap.guardUntil = 0
+    antiTrap.releaseUntil = 0
+    antiTrap.healthGuardUntil = 0
+end
+
+local function bindAntiTrap(character, humanoid)
+    if antiTrap.character ~= character then
+        antiTrap.restore()
+        antiTrap.character = character
+        antiTrap.walkSpeed = humanoid.WalkSpeed > 0 and humanoid.WalkSpeed or 0
+        antiTrap.nextScan = 0
+        antiTrap.nextRelease = 0
+    end
+    if not CONFIG.AntiTrap then
+        return
+    end
+
+    -- Our own listeners must survive the periodic rescan, so create them once
+    -- per character and remember their functions.
+    if antiTrap.listenerCharacter ~= character then
+        antiTrap.listenerCharacter = character
+        for _, attribute in ipairs({ "iTRPED", "iTRPED3", "TrapRelease" }) do
+            local ok, signal = pcall(function()
+                return humanoid:GetAttributeChangedSignal(attribute)
+            end)
+            if ok and signal then
+                local function listener()
+                    if not CONFIG.AntiTrap or antiTrap.character ~= character then
+                        return
+                    end
+                    if humanoid:GetAttribute("iTRPED") == true
+                        or humanoid:GetAttribute("iTRPED3") == true then
+                        neutralizeTrap(humanoid, trapEscapeWindow())
+                    end
+                end
+                antiTrap.listenerFunctions[listener] = true
+                local connection = signal:Connect(listener)
+                antiTrap.attributeConnections[connection] = true
+            end
+        end
+    end
+
+    local now = os.clock()
+    if now < antiTrap.nextScan then
+        return
+    end
+    antiTrap.nextScan = now + 0.25
+
+    -- The trap module can create its connections a moment after the character
+    -- spawns, so keep rescanning instead of stopping after the first batch.
+    for _, attribute in ipairs({ "iTRPED", "iTRPED3", "TrapRelease" }) do
+        local ok, signal = pcall(function()
+            return humanoid:GetAttributeChangedSignal(attribute)
+        end)
+        if ok and signal then
+            for _, connection in ipairs(getConnectionsOf(signal)) do
+                if not antiTrap.attributeConnections[connection]
+                    and not antiTrap.listenerFunctions[connection.Function] then
+                    setConnectionEnabled(connection, false)
+                    antiTrap.connections[connection] = true
+                end
+            end
+        end
+    end
+
+    -- The trap module also listens to HealthChanged. If the server applies a
+    -- trap hit in the same frame as the attribute update, that listener can
+    -- still start the camera lock. Disable only the trap module's listener.
+    for _, connection in ipairs(getConnectionsOf(humanoid.HealthChanged)) do
+        if isTrapCallback(connection.Function) then
+            setConnectionEnabled(connection, false)
+            antiTrap.connections[connection] = true
+        end
+    end
+end
+
+local function nearestTrap(root)
+    local best
+    local bestDistance = math.huge
+    for _, trap in ipairs(getTraps()) do
+        local part = trapPart(trap)
+        if part then
+            local distance = (part.Position - root.Position).Magnitude
+            if distance < bestDistance then
+                bestDistance = distance
+                best = trap
+            end
+        end
+    end
+    return best, bestDistance
+end
+
+local function updateAntiTrap()
+    local character, root, humanoid = getRoot()
+    if not (humanoid and root) then
+        return
+    end
+
+    if not CONFIG.AntiTrap then
+        if antiTrap.character then
+            antiTrap.restore()
+            antiTrap.character = nil
+            fireTrapRelease()
+            pcall(function()
+                humanoid:SetAttribute("TrapRelease", false)
+            end)
+        end
+        antiTrap.walkSpeed = 0
+        return
+    end
+
+    bindAntiTrap(character, humanoid)
+
+    local now = os.clock()
+    local trapped = humanoid:GetAttribute("iTRPED") == true
+        or humanoid:GetAttribute("iTRPED3") == true
+    local _, nearDistance = nearestTrap(root)
+    local nearTrap = nearDistance ~= nil and nearDistance <= 12
+
+    if trapped then
+        if antiTrap.trappedSince <= 0 then
+            antiTrap.trappedSince = now
+        end
+    else
+        antiTrap.trappedSince = 0
+    end
+
+    if trapped or nearTrap then
+        antiTrap.contactAt = now
+    end
+
+    if trapped then
+        antiTrap.guardUntil = math.max(antiTrap.guardUntil, now + 2)
+        antiTrap.releaseUntil = math.max(antiTrap.releaseUntil, now + 1.5)
+        antiTrap.healthGuardUntil = math.max(antiTrap.healthGuardUntil, now + 2)
+    elseif nearTrap then
+        -- Shield the player before the server trap state arrives. This keeps
+        -- the camera, movement and stamina stable while walking across a trap.
+        antiTrap.guardUntil = math.max(antiTrap.guardUntil, now + 0.6)
+    end
+
+    if not trapped and humanoid.WalkSpeed > 0 then
+        antiTrap.walkSpeed = humanoid.WalkSpeed
+    end
+
+    -- Keep the shield up for a moment after the last contact so repeated
+    -- stepping on and off the same trap does not reopen the gap.
+    local shielded = trapped
+        or now < antiTrap.guardUntil
+        or now - antiTrap.contactAt < 2
+
+    -- Block the trap state at first. If the server still has us trapped after
+    -- the grace period, let the game's escape minigame run and finish its bar
+    -- so the official release path can fire.
+    local escapeWindow = trapEscapeWindow()
+
+    -- The trap module also has a 0.5s polling loop that cannot be disabled.
+    -- Keep the trap attributes neutral every frame so that loop never sees a
+    -- live trap state, even when the player keeps stepping on the trap.
+    pcall(function()
+        if humanoid:GetAttribute("iTRPED") ~= false then
+            humanoid:SetAttribute("iTRPED", false)
+        end
+        if not escapeWindow then
+            if humanoid:GetAttribute("iTRPED3") ~= false then
+                humanoid:SetAttribute("iTRPED3", false)
+            end
+            if humanoid:GetAttribute("TrapRelease") ~= true then
+                humanoid:SetAttribute("TrapRelease", true)
+            end
+        elseif humanoid:GetAttribute("TrapRelease") ~= false then
+            -- Unblock the escape minigame for the window so we can finish it.
+            humanoid:SetAttribute("TrapRelease", false)
+        end
+        if humanoid:GetAttribute("TrapPos") ~= nil then
+            humanoid:SetAttribute("TrapPos", nil)
+        end
+    end)
+
+    if escapeWindow then
+        forceTrapEscape()
+    end
+
+    if shielded then
+        -- Kill the trap camera lock and any leftover local trap state.
+        pcall(function()
+            RunService:UnbindFromRenderStep("YawBind")
+        end)
+        local camera = Workspace.CurrentCamera
+        if camera and camera.CameraSubject ~= humanoid then
+            camera.CameraSubject = humanoid
+        end
+        local gameState = getStaminaStateRef and getStaminaStateRef()
+        local vars = gameState and gameState.vars
+        if type(vars) == "table" then
+            local maxStamina = gameState.CONFIG and gameState.CONFIG.MAX_STAMINA or 100
+            pcall(function()
+                vars.rTrapped = false
+                vars.trapCamTurn = false
+                vars.trapCamPos = nil
+                if type(vars.stamina) == "number" then
+                    vars.stamina = maxStamina
+                end
+            end)
+        end
+
+        -- Undo the trap movement lock. The server can zero WalkSpeed again
+        -- while the player is still standing on the trap.
+        if antiTrap.walkSpeed > 0 and humanoid.WalkSpeed < antiTrap.walkSpeed then
+            humanoid.WalkSpeed = antiTrap.walkSpeed
+        end
+
+        if trapped then
+            -- Some traps anchor or platform-stand the character. Release the
+            -- local movement lock so the player can walk off the trap.
+            if root.Anchored then
+                pcall(function()
+                    root.Anchored = false
+                end)
+            end
+            if humanoid.PlatformStand then
+                pcall(function()
+                    humanoid.PlatformStand = false
+                end)
+            end
+            if humanoid.Sit then
+                pcall(function()
+                    humanoid.Sit = false
+                end)
+            end
+        end
+    end
+
+    -- A trap can hurt before its attribute replicates. Keep health stable for
+    -- the short contact window, then let normal damage work again.
+    if now < antiTrap.healthGuardUntil
+        and humanoid.Health > 0
+        and humanoid.Health < humanoid.MaxHealth then
+        humanoid.Health = humanoid.MaxHealth
+    end
+
+    -- Use the game's own escape event so the server releases the player.
+    -- Fire immediately and retry while the trap state persists; this is what
+    -- stops repeated hits when the player keeps stepping on the trap.
+    if trapped or now < antiTrap.releaseUntil then
+        fireTrapRelease(trapped)
+    end
+end
+
+----------------------------------------------------------------
+-- Infinite Stamina
+----------------------------------------------------------------
+
+local stamina = { stateRefresh = 0, consumptionConnections = {}, consumptionNextScan = 0 }
+
+local function findStamina()
+    if stamina.frame and stamina.frame.Parent then
+        return stamina.frame
+    end
+    stamina.frame = nil
+    for _, child in ipairs(PG:GetChildren()) do
+        if child:IsA("ScreenGui") then
+            local frame = child:FindFirstChild("Frame")
+            local candidate = frame and frame:FindFirstChild("StaminaFrame")
+            if candidate and candidate:FindFirstChild("Bar") and candidate:FindFirstChild("Text") then
+                stamina.frame = candidate
+                return candidate
+            end
+        end
+    end
+end
+
+local function getStaminaState()
+    if stamina.state
+        and type(stamina.state.vars) == "table"
+        and type(stamina.state.vars.stamina) == "number" then
+        return stamina.state
+    end
+    stamina.state = nil
+    if os.clock() < stamina.stateRefresh then
+        return nil
+    end
+    stamina.stateRefresh = os.clock() + 0.5
+
+    -- BindableFunction.OnInvoke cannot be read directly. The game's
+    -- stamina-consumption listener holds the same state table as an upvalue.
+    local bindable = ReplicatedStorage:FindFirstChild("TKSMNA")
+    if not (bindable and bindable:IsA("BindableEvent")) then
+        return nil
+    end
+
+    for _, connection in ipairs(getConnectionsOf(bindable.Event)) do
+        local callback = connection.Function
+        if type(callback) == "function" then
+            for index = 1, 20 do
+                local ok, first, second = pcall(debug.getupvalue, callback, index)
+                if not ok then
+                    break
+                end
+                if first == nil and second == nil then
+                    break
+                end
+                -- Some executors return (name, value); others return only value.
+                local value = type(second) == "table" and second or first
+                if type(value) == "table"
+                    and type(value.vars) == "table"
+                    and type(value.vars.stamina) == "number" then
+                    stamina.state = value
+                    return value
+                end
+            end
+        end
+    end
+end
+
+getStaminaStateRef = getStaminaState
+
+local function isStaminaConsumer(callback)
+    if type(callback) ~= "function" then
+        return false
+    end
+    local ok, env = pcall(getfenv, callback)
+    if ok and type(env) == "table" and env.script and env.script.Name == "C_H" then
+        return true
+    end
+    for index = 1, 20 do
+        local ok2, first, second = pcall(debug.getupvalue, callback, index)
+        if not ok2 then
+            break
+        end
+        if first == nil and second == nil then
+            break
+        end
+        local value = type(second) == "table" and second or first
+        if type(value) == "table"
+            and type(value.vars) == "table"
+            and type(value.vars.stamina) == "number" then
+            return true
+        end
+    end
+    return false
+end
+
+local function disableStaminaConsumption(character)
+    if stamina.consumptionCharacter == character and next(stamina.consumptionConnections) ~= nil then
+        return
+    end
+    if stamina.consumptionCharacter == character and os.clock() < stamina.consumptionNextScan then
+        return
+    end
+    stamina.consumptionNextScan = os.clock() + 1
+
+    for connection in pairs(stamina.consumptionConnections) do
+        setConnectionEnabled(connection, true)
+    end
+    stamina.consumptionConnections = {}
+    stamina.consumptionCharacter = character
+
+    local bindable = ReplicatedStorage:FindFirstChild("TKSMNA")
+    if bindable and bindable:IsA("BindableEvent") then
+        for _, connection in ipairs(getConnectionsOf(bindable.Event)) do
+            if isStaminaConsumer(connection.Function) then
+                setConnectionEnabled(connection, false)
+                stamina.consumptionConnections[connection] = true
+            end
+        end
+    end
+end
+
+local function restoreStaminaConsumption()
+    for connection in pairs(stamina.consumptionConnections) do
+        setConnectionEnabled(connection, true)
+    end
+    stamina.consumptionConnections = {}
+    stamina.consumptionCharacter = nil
+    stamina.consumptionNextScan = 0
+end
+
+local function updateStamina()
+    if not CONFIG.InfiniteStamina then
+        restoreStaminaConsumption()
+        return
+    end
+
+    local character, root, humanoid = getRoot()
+    if character and humanoid and root then
+        if character ~= stamina.character then
+            stamina.character = character
+            stamina.state = nil
+            stamina.stateRefresh = 0
+        end
+        local state = getStaminaState()
+        if state then
+            state.vars.stamina = 100
+        end
+        disableStaminaConsumption(character)
+    end
+
+    local frame = findStamina()
+    if frame then
+        local bar = frame:FindFirstChild("Bar")
+        local text = frame:FindFirstChild("Text")
+        if bar and bar.Size.X.Scale < 0.999 then
+            bar.Size = UDim2.new(1, 0, bar.Size.Y.Scale, bar.Size.Y.Offset)
+        end
+        if text and text.Text ~= "100" then
+            text.Text = "100"
+        end
+    end
+end
+
+----------------------------------------------------------------
+-- Infinite Nightvision
+----------------------------------------------------------------
+
+local nv = {}
+
+local function findNightvisionFrame()
+    if nv.frame and nv.frame.Parent then
+        return nv.frame
+    end
+    nv.frame = nil
+    for _, child in ipairs(PG:GetChildren()) do
+        if child:IsA("ScreenGui") then
+            local frame = child:FindFirstChild("Frame")
+            local candidate = frame and frame:FindFirstChild("NVFrame")
+            if candidate and candidate:FindFirstChild("Bar") then
+                nv.frame = candidate
+                return candidate
+            end
+        end
+    end
+    for _, descendant in ipairs(PG:GetDescendants()) do
+        if descendant.Name == "NVFrame" and descendant:IsA("Frame")
+            and descendant:FindFirstChild("Bar") then
+            nv.frame = descendant
+            return descendant
+        end
+    end
+end
+
+local function restoreNightvisionConfig()
+    if nv.configState and nv.configOriginal then
+        local cfg = nv.configState.CONFIG
+        if cfg then
+            pcall(function()
+                cfg.NVG_TAKE = nv.configOriginal.take
+            end)
+            pcall(function()
+                cfg.NVG_REGEN = nv.configOriginal.regen
+            end)
+        end
+    end
+    nv.configState = nil
+    nv.configOriginal = nil
+end
+
+local function lockNightvisionConfig(state)
+    if not state or not state.CONFIG then
+        return
+    end
+    if nv.configState ~= state then
+        restoreNightvisionConfig()
+        nv.configState = state
+        nv.configOriginal = {}
+        pcall(function()
+            nv.configOriginal.take = state.CONFIG.NVG_TAKE
+            nv.configOriginal.regen = state.CONFIG.NVG_REGEN
+        end)
+    end
+    pcall(function()
+        state.CONFIG.NVG_TAKE = 0
+        state.CONFIG.NVG_REGEN = 0
+    end)
+
+    local maxPower = 100
+    pcall(function()
+        maxPower = tonumber(state.CONFIG.MAX_NVG_P) or 100
+    end)
+    local function fillHolder(holder)
+        if holder == nil then
+            return
+        end
+        if type(holder) == "table" then
+            for key, value in pairs(holder) do
+                if type(value) == "number" then
+                    local lower = string.lower(tostring(key))
+                    if string.find(lower, "power", 1, true)
+                        or string.find(lower, "battery", 1, true)
+                        or string.find(lower, "charge", 1, true)
+                        or string.find(lower, "energy", 1, true) then
+                        pcall(function()
+                            holder[key] = maxPower
+                        end)
+                    end
+                end
+            end
+        end
+        for _, key in ipairs({
+            "power", "Power", "battery", "Battery",
+            "charge", "Charge", "energy", "Energy",
+            "percent", "Percent",
+        }) do
+            local ok, value = pcall(function()
+                return holder[key]
+            end)
+            if ok and type(value) == "number" then
+                pcall(function()
+                    holder[key] = maxPower
+                end)
+            end
+        end
+    end
+
+    local nvg = state.nvg
+    fillHolder(nvg)
+    if type(nvg) == "table" then
+        fillHolder(nvg.NVHandler)
+        fillHolder(nvg.module)
+    end
+end
+
+local function updateNightvision()
+    if not CONFIG.InfiniteNightvision then
+        if nv.configState then
+            restoreNightvisionConfig()
+        end
+        return
+    end
+
+    local state = getStaminaState()
+    if state then
+        lockNightvisionConfig(state)
+    end
+
+    local frame = findNightvisionFrame()
+    if frame then
+        local bar = frame:FindFirstChild("Bar")
+        if bar and bar.Size.X.Scale < 0.999 then
+            bar.Size = UDim2.new(1, 0, bar.Size.Y.Scale, bar.Size.Y.Offset)
+        end
+    end
+end
+
+----------------------------------------------------------------
+-- Jump controls
+----------------------------------------------------------------
+
+local jump = { next = 0 }
+
+local function restoreJumpConfig()
+    if jump.stateConfig and jump.configOriginal then
+        local cfg = jump.stateConfig.CONFIG
+        if cfg then
+            pcall(function()
+                cfg.JUMP_COOLDOWN = jump.configOriginal.cooldown
+            end)
+            pcall(function()
+                cfg.JUMP_STAMINA = jump.configOriginal.stamina
+            end)
+        end
+    end
+    jump.stateConfig = nil
+    jump.configOriginal = nil
+end
+
+local function applyJumpConfig(state)
+    if not state or not state.CONFIG then
+        return
+    end
+    if jump.stateConfig ~= state then
+        restoreJumpConfig()
+        jump.stateConfig = state
+        jump.configOriginal = {}
+        pcall(function()
+            jump.configOriginal.cooldown = state.CONFIG.JUMP_COOLDOWN
+            jump.configOriginal.stamina = state.CONFIG.JUMP_STAMINA
+        end)
+    end
+    if CONFIG.NoJumpCooldown then
+        pcall(function()
+            state.CONFIG.JUMP_COOLDOWN = 0
+        end)
+        pcall(function()
+            state.CONFIG.JUMP_STAMINA = 0
+        end)
+        -- Some versions gate the request on the last jump timestamp even
+        -- after the cooldown value changes. Keep it ready as a fallback.
+        pcall(function()
+            state.vars.lastJump = -math.huge
+            state.vars.can_jump2 = true
+        end)
+    else
+        restoreJumpConfig()
+    end
+end
+
+local function doInfiniteJump()
+    local _, root, humanoid = getRoot()
+    if not (root and humanoid and humanoid.Health > 0) then
+        return
+    end
+    pcall(function()
+        humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+    end)
+    pcall(function()
+        local velocity = root.AssemblyLinearVelocity
+        root.AssemblyLinearVelocity = Vector3.new(
+            velocity.X,
+            math.max(velocity.Y, 48),
+            velocity.Z
+        )
+    end)
+end
+
+local function updateMovementCheats()
+    local _, root, humanoid = getRoot()
+    if not (root and humanoid and humanoid.Health > 0) then
+        return
+    end
+
+    if CONFIG.NoJumpCooldown then
+        local state = getStaminaState()
+        if state then
+            applyJumpConfig(state)
+        end
+        if UserInputService:IsKeyDown(Enum.KeyCode.Space) then
+            local humanoidState = humanoid:GetState()
+            if humanoidState ~= Enum.HumanoidStateType.Jumping
+                and humanoidState ~= Enum.HumanoidStateType.Freefall then
+                humanoid.Jump = true
+            end
+        end
+    elseif jump.stateConfig then
+        restoreJumpConfig()
+    end
+
+    if CONFIG.InfiniteJump
+        and UserInputService:IsKeyDown(Enum.KeyCode.Space)
+        and os.clock() >= jump.next then
+        jump.next = os.clock() + 0.1
+        doInfiniteJump()
+    end
+end
+
+track(UserInputService.JumpRequest:Connect(function()
+    if CONFIG.InfiniteJump then
+        doInfiniteJump()
+    end
+end))
+
+----------------------------------------------------------------
+-- Stunstick Aura
+----------------------------------------------------------------
+
+local stun = { busy = false, status = "STANDBY" }
+
+local function findStunTool()
+    local character = LP.Character
+    if character then
+        for _, tool in ipairs(character:GetChildren()) do
+            if tool:IsA("Tool") and string.find(string.lower(tool.Name), "stun", 1, true) then
+                return tool, true
+            end
+        end
+    end
+    local backpack = LP:FindFirstChildOfClass("Backpack")
+    if backpack then
+        for _, tool in ipairs(backpack:GetChildren()) do
+            if tool:IsA("Tool") and string.find(string.lower(tool.Name), "stun", 1, true) then
+                return tool, false
+            end
+        end
+    end
+end
+
+local function findRake()
+    local rake = Workspace:FindFirstChild("Rake")
+    if rake and rake:IsA("Model") then
+        return rake
+    end
+    local filter = Workspace:FindFirstChild("Filter")
+    rake = filter and filter:FindFirstChild("Rake")
+    if rake and rake:IsA("Model") then
+        return rake
+    end
+end
+
+local function getRakeHitParts(rake, fromPosition)
+    local list = {}
+    if not (rake and fromPosition) then
+        return list
+    end
+    for _, descendant in ipairs(rake:GetDescendants()) do
+        if descendant:IsA("BasePart") and descendant.Name ~= "AttackHitbox" then
+            table.insert(list, {
+                part = descendant,
+                distance = (descendant.Position - fromPosition).Magnitude,
+            })
+        end
+    end
+    table.sort(list, function(a, b)
+        return a.distance < b.distance
+    end)
+    return list
+end
+
+-- The tool creates a client-side "HitPart" welded to the handle. We only use
+-- the real body parts of the Rake for "H" and never call Activate, so the
+-- StunStick stays still while the aura attacks.
+
+local function updateStun()
+    if not CONFIG.StunstickAura then
+        stun.status = "OFF"
+        return
+    end
+    if not CONFIG.StunstickAura_Auto then
+        stun.status = "AUTO OFF"
+        return
+    end
+    if stun.busy then
+        return
+    end
+
+    local rake = findRake()
+    local rakeRoot = rake and rake:FindFirstChild("HumanoidRootPart")
+    local _, root, humanoid = getRoot()
+    if not (rake and rakeRoot and root and humanoid) then
+        stun.status = "NO RAKE"
+        return
+    end
+
+    local rakeHumanoid = rake:FindFirstChildOfClass("Humanoid")
+    if not rakeHumanoid or rakeHumanoid.Health <= 0 then
+        stun.status = "RAKE DOWN"
+        return
+    end
+
+    if humanoid.Health <= 0 then
+        return
+    end
+
+    local tool, equipped = findStunTool()
+    if not tool then
+        stun.status = "NO STUNSTICK"
+        return
+    end
+    if not equipped then
+        stun.status = "EQUIP STUNSTICK"
+        return
+    end
+    if tool:GetAttribute("Malfunc") then
+        stun.status = "MALFUNCTION"
+        return
+    end
+
+    local stationPower = ReplicatedStorage:FindFirstChild("StationPower")
+    if stationPower and stationPower:IsA("BoolValue") and not stationPower.Value then
+        stun.status = "NO POWER"
+        return
+    end
+
+    local getter = ReplicatedStorage:FindFirstChild("GSTMNA")
+    if getter and getter:IsA("BindableFunction") then
+        local ok, value = pcall(function()
+            return getter:Invoke()
+        end)
+        if ok and type(value) == "number" and value < 12 then
+            stun.status = "LOW STAMINA"
+            return
+        end
+    end
+
+    local event = tool:FindFirstChild("Event")
+    if not event or not event:IsA("RemoteEvent") then
+        stun.status = "EVENT MISSING"
+        return
+    end
+
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { LP.Character, rake, espFolder }
+    local oldAura = Workspace:FindFirstChild("StivaAura")
+    if oldAura then
+        params.FilterDescendantsInstances = { LP.Character, rake, espFolder, oldAura }
+    end
+    if Workspace:Raycast(root.Position, rakeRoot.Position - root.Position, params) then
+        stun.status = "NO LINE OF SIGHT"
+        return
+    end
+
+    -- Mirror the hit flow manually without playing a swing animation:
+    -- "S" starts the swing server-side, "H" reports the Rake part. The busy
+    -- flag is released as soon as "H" is sent so the next swing starts with
+    -- no extra cooldown (spam-click speed).
+    stun.busy = true
+    stun.status = "CAST"
+    pcall(function()
+        event:FireServer("S")
+    end)
+
+    -- Do not consume stamina for aura hits. The normal tool drains 12 per
+    -- swing, which at spam speed empties the bar in about a second and stops
+    -- the aura completely.
+
+    task.delay(0.2, function()
+        if not CONFIG.StunstickAura or not CONFIG.StunstickAura_Auto then
+            stun.busy = false
+            return
+        end
+        if tool.Parent ~= LP.Character then
+            stun.busy = false
+            return
+        end
+
+        local ok, err = pcall(function()
+            local currentRake = findRake()
+            local currentRakeRoot = currentRake and currentRake:FindFirstChild("HumanoidRootPart")
+            local _, currentPlayerRoot = getRoot()
+            if not (currentRakeRoot and currentPlayerRoot) then
+                return
+            end
+
+            -- Send "H" for several body parts: the server only accepts the
+            -- ones inside its own hit validation window.
+            local parts = getRakeHitParts(currentRake, currentPlayerRoot.Position)
+            local sent = 0
+            for index = 1, math.min(#parts, 4) do
+                pcall(function()
+                    event:FireServer("H", parts[index].part)
+                end)
+                sent = sent + 1
+            end
+            if sent > 0 then
+                stun.status = "HIT x" .. sent
+            end
+        end)
+
+        if not ok then
+            stun.status = "ERR " .. string.sub(tostring(err), 1, 48)
+        end
+        task.delay(0.15, function()
+            stun.busy = false
+        end)
+    end)
+end
+
+----------------------------------------------------------------
+-- Instant Kill Rake
+----------------------------------------------------------------
+
+stun.instantKillNext = 0
+
+local function updateInstantKillRake()
+    if not CONFIG.InstantKillRake or os.clock() < stun.instantKillNext then
+        return
+    end
+    local rake = findRake()
+    if not rake then
+        return
+    end
+    local rakeRoot = rake:FindFirstChild("HumanoidRootPart")
+    local rakeHumanoid = rake:FindFirstChildOfClass("Humanoid")
+    if not (rakeRoot and rakeHumanoid) or rakeHumanoid.Health <= 0 then
+        return
+    end
+
+    -- Trap only: the Rake must actually be caught by a trap.
+    local trapped = false
+    for _, attribute in ipairs({ "iTRPED", "iTRPED3" }) do
+        local ok, value = pcall(function()
+            return rakeHumanoid:GetAttribute(attribute)
+        end)
+        if ok and value == true then
+            trapped = true
+            break
+        end
+    end
+    if not trapped then
+        return
+    end
+
+    -- Find the trap holding the Rake.
+    local trapHitbox
+    local bestDistance = math.huge
+    for _, trap in ipairs(getTraps()) do
+        local part = trapPart(trap)
+        if part then
+            local distance = (part.Position - rakeRoot.Position).Magnitude
+            if distance < bestDistance then
+                bestDistance = distance
+                trapHitbox = part
+            end
+        end
+    end
+    if not trapHitbox then
+        return
+    end
+
+    stun.instantKillNext = os.clock() + 0.2
+
+    -- Push the Rake into the trap hitbox. Touch interests are processed by
+    -- the server, so the game's own trap code sees the contact for real and
+    -- applies its damage to the Rake.
+    local fireTouch = rawget(getgenv(), "firetouchinterest")
+    if type(fireTouch) ~= "function" then
+        fireTouch = rawget(getfenv(), "firetouchinterest")
+    end
+    if type(fireTouch) ~= "function" then
+        return
+    end
+
+    local parts = getRakeHitParts(rake, trapHitbox.Position)
+    task.spawn(function()
+        for index = 1, math.min(#parts, 3) do
+            local rakePart = parts[index].part
+            pcall(fireTouch, rakePart, trapHitbox, 0)
+            task.wait()
+            pcall(fireTouch, rakePart, trapHitbox, 1)
+        end
+    end)
+end
+
+----------------------------------------------------------------
+-- Fullbright / No Fog
+----------------------------------------------------------------
+
+local light = {}
+
+local function applyFullbright()
+    local current = Lighting
+    if not light.fullbright then
+        light.fullbright = {
+            Brightness = current.Brightness,
+            Ambient = current.Ambient,
+            OutdoorAmbient = current.OutdoorAmbient,
+            GlobalShadows = current.GlobalShadows,
+            ClockTime = current.ClockTime,
+            ExposureCompensation = current.ExposureCompensation,
+            Effects = {},
+        }
+    end
+
+    current.Brightness = 2
+    current.Ambient = Color3.fromRGB(200, 200, 200)
+    current.OutdoorAmbient = Color3.fromRGB(200, 200, 200)
+    current.GlobalShadows = false
+    current.ClockTime = 12
+    current.ExposureCompensation = 0.5
+
+    for _, child in ipairs(current:GetChildren()) do
+        if child:IsA("ColorCorrectionEffect") then
+            if light.fullbright.Effects[child] == nil then
+                light.fullbright.Effects[child] = child.Enabled
+            end
+            child.Enabled = false
+        end
+    end
+end
+
+local function restoreFullbright()
+    if not light.fullbright then
+        return
+    end
+    local current = Lighting
+    current.Brightness = light.fullbright.Brightness
+    current.Ambient = light.fullbright.Ambient
+    current.OutdoorAmbient = light.fullbright.OutdoorAmbient
+    current.GlobalShadows = light.fullbright.GlobalShadows
+    current.ClockTime = light.fullbright.ClockTime
+    current.ExposureCompensation = light.fullbright.ExposureCompensation
+    for effect, enabled in pairs(light.fullbright.Effects) do
+        if effect and effect.Parent then
+            effect.Enabled = enabled
+        end
+    end
+    light.fullbright = nil
+end
+
+local function applyNoFog()
+    local current = Lighting
+    if not light.noFog then
+        light.noFog = {
+            FogStart = current.FogStart,
+            FogEnd = current.FogEnd,
+            Atmospheres = {},
+        }
+    end
+
+    current.FogStart = 0
+    current.FogEnd = 100000
+
+    for _, child in ipairs(current:GetChildren()) do
+        if child:IsA("Atmosphere") then
+            if light.noFog.Atmospheres[child] == nil then
+                light.noFog.Atmospheres[child] = {
+                    Density = child.Density,
+                    Haze = child.Haze,
+                    Glare = child.Glare,
+                    Offset = child.Offset,
+                }
+            end
+            child.Density = 0
+            child.Haze = 0
+            child.Glare = 0
+            child.Offset = 0
+        end
+    end
+end
+
+local function restoreNoFog()
+    if not light.noFog then
+        return
+    end
+    local current = Lighting
+    current.FogStart = light.noFog.FogStart
+    current.FogEnd = light.noFog.FogEnd
+    for atmosphere, state in pairs(light.noFog.Atmospheres) do
+        if atmosphere and atmosphere.Parent then
+            atmosphere.Density = state.Density
+            atmosphere.Haze = state.Haze
+            atmosphere.Glare = state.Glare
+            atmosphere.Offset = state.Offset
+        end
+    end
+    light.noFog = nil
+end
+
+local function updateLighting()
+    if CONFIG.Fullbright then
+        applyFullbright()
+    elseif light.fullbright then
+        restoreFullbright()
+    end
+
+    if CONFIG.NoFog then
+        applyNoFog()
+    elseif light.noFog then
+        restoreNoFog()
+    end
+end
+
+pcall(function()
+    RunService:UnbindFromRenderStep("StivaLighting")
+end)
+RunService:BindToRenderStep("StivaLighting", Enum.RenderPriority.Last.Value, function()
+    updateLighting()
+end)
+
+pcall(function()
+    RunService:UnbindFromRenderStep("StivaNightvision")
+end)
+RunService:BindToRenderStep("StivaNightvision", Enum.RenderPriority.Last.Value, function()
+    updateNightvision()
+end)
+
+----------------------------------------------------------------
+-- Status
+----------------------------------------------------------------
+
+local function updateStatus()
+    local tool, equipped = findStunTool()
+    if tool then
+        local place = equipped and "EQUIPPED" or "IN BACKPACK"
+        local auraText
+        if not CONFIG.StunstickAura then
+            auraText = "OFF"
+        elseif not CONFIG.StunstickAura_Auto then
+            auraText = "AUTO OFF"
+        else
+            auraText = "UNLIMITED  •  " .. stun.status
+        end
+        exploitStatus.Text = "StunStick: " .. place .. "  •  Aura: " .. auraText
+        exploitStatus.TextColor3 = equipped and C.good or C.accentDark
+    else
+        exploitStatus.Text = "StunStick: NOT IN INVENTORY"
+        exploitStatus.TextColor3 = C.accentDark
+    end
+
+    if CONFIG.AntiTrap then
+        if os.clock() < antiTrap.guardUntil then
+            antiStatus.Text = "Anti Trap: ACTIVE  •  contact shield engaged"
+        else
+            antiStatus.Text = "Anti Trap: ACTIVE  •  trap neutralization ready"
+        end
+        antiStatus.TextColor3 = C.good
+    else
+        antiStatus.Text = "Anti Trap: OFF"
+        antiStatus.TextColor3 = C.subtext
+    end
+end
+
+----------------------------------------------------------------
+-- Update loop
+----------------------------------------------------------------
+
+refreshAll = function()
+    updatePlayerESP()
+    updateRakeESP()
+    updateFlareESP()
+    updateTrapESP()
+    updateScrapESP()
+    updateSupplyboxESP()
+    updateLighting()
+    updateStatus()
+end
+
+local accumulators = { esp = 0, flare = 0, status = 0 }
+
+-- Anti Trap runs before rendering so trap attributes are neutralized before
+-- the trap module's polling loop and camera render step can react.
+antiTrap.renderConnection = RunService.RenderStepped:Connect(updateAntiTrap)
+
+local connection = RunService.Heartbeat:Connect(function(delta)
+    updateStamina()
+    updateMovementCheats()
+    updateInstantKillRake()
+    pcall(hud.updatePower)
+    local okDay, errDay = pcall(hud.updateDay)
+    if not okDay then
+        hud.day.frame.Visible = true
+        hud.day.value.Text = "ERR " .. tostring(errDay)
+        hud.day.value.TextColor3 = C.bad
+        hud.layout()
+    end
+    local okVolt, errVolt = pcall(hud.updateVolt)
+    if not okVolt then
+        hud.volt.frame.Visible = true
+        hud.volt.value.Text = "ERR " .. tostring(errVolt)
+        hud.volt.value.TextColor3 = C.bad
+        hud.layout()
+    end
+    local okRake, errRake = pcall(hud.updateRake)
+    if not okRake then
+        hud.rake.frame.Visible = true
+        hud.rake.value.Text = "ERR " .. tostring(errRake)
+        hud.rake.value.TextColor3 = C.bad
+        hud.layout()
+    end
+
+    accumulators.esp = accumulators.esp + delta
+    accumulators.flare = accumulators.flare + delta
+    accumulators.status = accumulators.status + delta
+
+    if accumulators.esp >= 0.05 then
+        accumulators.esp = 0
+        updatePlayerESP()
+        updateRakeESP()
+        updateTrapESP()
+        updateScrapESP()
+        updateSupplyboxESP()
+        local okStun, errStun = pcall(updateStun)
+        if not okStun then
+            stun.status = "ERR " .. string.sub(tostring(errStun), 1, 48)
+        end
+    end
+
+    if accumulators.flare >= 0.5 then
+        accumulators.flare = 0
+        updateFlareESP()
+    end
+
+    if accumulators.status >= 0.5 then
+        accumulators.status = 0
+        updateStatus()
+    end
+end)
+
+------ Auto Collect Scrap
+-- Scrap lives in Workspace.Filter as Models with LevelVal / PointsVal and a
+-- "Scrap" part, exactly like the ESP scrap scan.
+local function getScrapParts()
+    local parts = {}
+    local filter = Workspace:FindFirstChild("Filter")
+    if not filter then
+        return parts
+    end
+    local ok, descendants = pcall(function()
+        return filter:GetDescendants()
+    end)
+    if not ok or not descendants then
+        return parts
+    end
+    local seen = {}
+    local scanned = 0
+    for _, descendant in ipairs(descendants) do
+        scanned = scanned + 1
+        if scanned > 8000 then
+            break
+        end
+        if descendant:IsA("Model") and not seen[descendant] then
+            local levelValue = descendant:FindFirstChild("LevelVal")
+            local pointsValue = descendant:FindFirstChild("PointsVal")
+            if levelValue and pointsValue then
+                local part = descendant:FindFirstChild("Scrap")
+                if not (part and part:IsA("BasePart")) then
+                    part = descendant:FindFirstChildWhichIsA("BasePart", true)
+                end
+                if part and part:IsA("BasePart") then
+                    seen[descendant] = true
+                    table.insert(parts, part)
+                end
+            end
+        end
+    end
+    return parts
+end
+
+local function getScrapPoints()
+    local backpack = LP:FindFirstChild("Backpack")
+    local folder = backpack and backpack:FindFirstChild("ScrapFolder")
+    local points = folder and folder:FindFirstChild("Points")
+    return points and points.Value or nil
+end
+
+local function nearestScrapPart(root, skip)
+    local best
+    local bestDistance = math.huge
+    for _, part in ipairs(getScrapParts()) do
+        if part.Parent and not (skip and skip[part]) then
+            local distance = (part.Position - root.Position).Magnitude
+            if distance < bestDistance then
+                bestDistance = distance
+                best = part
+            end
+        end
+    end
+    return best
+end
+
+local autoCollectRunning = false
+local function autoCollectScrap()
+    if autoCollectRunning then
+        return
+    end
+    autoCollectRunning = true
+
+    local originalCFrame
+    local ok, err = pcall(function()
+        local duration = tonumber(CONFIG.AutoCollectScrapDuration) or 5
+        local startTime = os.clock()
+        local _, startRoot = getRoot()
+        originalCFrame = startRoot and startRoot.CFrame or nil
+        local collected = 0
+        local skipped = {}
+
+        local fireTouch = rawget(_G, "firetouchinterest")
+        if type(fireTouch) ~= "function" then
+            local okEnv, env = pcall(getgenv)
+            if okEnv and type(env) == "table" then
+                fireTouch = rawget(env, "firetouchinterest")
+            end
+        end
+        if type(fireTouch) ~= "function" then
+            local okFenv, fenv = pcall(getfenv)
+            if okFenv and type(fenv) == "table" then
+                fireTouch = rawget(fenv, "firetouchinterest")
+            end
+        end
+
+        while CONFIG.AutoCollectScrap and os.clock() - startTime < duration do
+            local character, root = getRoot()
+            if not (character and root) then
+                break
+            end
+            local okNearest, scrapPart = pcall(nearestScrapPart, root, skipped)
+            if not okNearest then
+                scrapPart = nil
+            end
+            if not scrapPart then
+                task.wait(0.25)
+            else
+                -- Another player may take the scrap between the scan and the
+                -- teleport, so keep one bad scrap from ending the whole run.
+                local okScrap = pcall(function()
+                    local scrapModel = scrapPart:FindFirstAncestorOfClass("Model")
+                    local beforePoints = getScrapPoints()
+                    -- Put the root inside the scrap so the Touched handler fires
+                    -- on both the client and the server, even if the game only
+                    -- listens for the HumanoidRootPart.
+                    root.CFrame = CFrame.new(scrapPart.Position + Vector3.new(0, 1, 0))
+                    task.wait(0.08)
+                    if type(fireTouch) == "function" then
+                        for _, part in ipairs(character:GetDescendants()) do
+                            if part:IsA("BasePart") then
+                                pcall(fireTouch, part, scrapPart, 0)
+                            end
+                        end
+                    end
+                    -- Wait up to 1s for the pickup. The model usually disappears,
+                    -- and the ScrapFolder points also go up.
+                    local pickedUp = false
+                    local waited = 0
+                    while waited < 1.0 do
+                        task.wait(0.1)
+                        waited = waited + 0.1
+                        if scrapPart.Parent == nil then
+                            pickedUp = true
+                            break
+                        end
+                        if scrapModel and scrapModel.Parent == nil then
+                            pickedUp = true
+                            break
+                        end
+                        local nowPoints = getScrapPoints()
+                        if beforePoints and nowPoints and nowPoints > beforePoints then
+                            pickedUp = true
+                            break
+                        end
+                    end
+                    if pickedUp then
+                        collected = collected + 1
+                    else
+                        -- Do not keep teleporting to a scrap that did not register.
+                        skipped[scrapPart] = true
+                    end
+                    if type(fireTouch) == "function" then
+                        for _, part in ipairs(character:GetDescendants()) do
+                            if part:IsA("BasePart") then
+                                pcall(fireTouch, part, scrapPart, 1)
+                            end
+                        end
+                    end
+                    -- Return to where we started so we do not stand in the next spawn.
+                    if originalCFrame and root and root.Parent then
+                        root.CFrame = originalCFrame
+                    end
+                end)
+                if not okScrap then
+                    skipped[scrapPart] = true
+                    if originalCFrame and root and root.Parent then
+                        pcall(function()
+                            root.CFrame = originalCFrame
+                        end)
+                    end
+                end
+                task.wait(0.1)
+            end
+        end
+
+        -- Auto-off after the configured duration.
+        if CONFIG.AutoCollectScrap then
+            CONFIG.AutoCollectScrap = false
+            pcall(refreshToggle, "AutoCollectScrap")
+            if refreshAll then
+                pcall(refreshAll)
+            end
+        end
+
+        if collected > 0 and type(genv.StivaRakeNotify) == "function" then
+            pcall(genv.StivaRakeNotify, "AUTO COLLECT", "Collected " .. tostring(collected) .. " scrap.")
+        elseif next(skipped) ~= nil and type(genv.StivaRakeNotify) == "function" then
+            pcall(genv.StivaRakeNotify, "AUTO COLLECT", "Could not collect scrap.", C.bad)
+        end
+    end)
+
+    autoCollectRunning = false
+    if not ok then
+        -- Never leave the character stranded on a scrap after an error.
+        local _, root = getRoot()
+        if originalCFrame and root and root.Parent then
+            pcall(function()
+                root.CFrame = originalCFrame
+            end)
+        end
+        CONFIG.AutoCollectScrap = false
+        pcall(refreshToggle, "AutoCollectScrap")
+        if refreshAll then
+            pcall(refreshAll)
+        end
+        if type(genv.StivaRakeNotify) == "function" then
+            pcall(genv.StivaRakeNotify, "AUTO COLLECT", "Error: " .. tostring(err), C.bad)
+        end
+    end
+end
+
+-- Activation watch: lives after autoCollectScrap() so this closure captures
+-- the real local function instead of a nil global. The thread is stored in
+-- genv so a reload cancels the previous watcher instead of stacking loops.
+genv.StivaRakeAutoCollectThread = task.spawn(function()
+    while true do
+        task.wait(0.25)
+        if CONFIG.AutoCollectScrap then
+            autoCollectScrap()
+        end
+    end
+end)
+
+------------------------------------------------------------
+-- Unload
+----------------------------------------------------------------
+
+local function unload()
+    CONFIG.AutoCollectScrap = false
+    if type(genv.StivaRakeAutoCollectThread) == "thread" then
+        pcall(task.cancel, genv.StivaRakeAutoCollectThread)
+        genv.StivaRakeAutoCollectThread = nil
+    end
+    if connection then
+        connection:Disconnect()
+    end
+    if antiTrap.renderConnection then
+        antiTrap.renderConnection:Disconnect()
+        antiTrap.renderConnection = nil
+    end
+    pcall(function()
+        RunService:UnbindFromRenderStep("StivaLighting")
+        RunService:UnbindFromRenderStep("StivaNightvision")
+    end)
+    antiTrap.restore()
+    antiTrap.character = nil
+    restoreStaminaConsumption()
+    restoreJumpConfig()
+    restoreNightvisionConfig()
+    for key in pairs(esp) do
+        removeEntry(key)
+    end
+    if espFolder then
+        espFolder:Destroy()
+    end
+    local oldAura = Workspace:FindFirstChild("StivaAura")
+    if oldAura then
+        oldAura:Destroy()
+    end
+    if light.fullbright then
+        restoreFullbright()
+    end
+    if light.noFog then
+        restoreNoFog()
+    end
+    cleanupUI()
+    if gui then
+        gui:Destroy()
+    end
+    genv.StivaRakeUnload = nil
+    genv.StivaRakeLoaded = nil
+    genv.StivaRakeOpenUI = nil
+    genv.StivaRakeCloseUI = nil
+    genv.StivaRakeNotify = nil
+end
+
+genv.StivaRakeUnload = unload
+genv.StivaRakeLoaded = true
+
+refreshAll()
+updateStatus()
+
+
