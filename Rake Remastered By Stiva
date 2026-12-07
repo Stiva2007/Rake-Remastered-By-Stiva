@@ -12,7 +12,7 @@
        - ITEM group: Stunstick Aura, Anti Trap, Infinite Nightvision
        - COLLECT group: Auto Collect Scrap (adjustable 5/10/15/30s)
      UI
-       - Press M to open / close
+       - Press RightShift to open / close
        - Draggable header, collapsible groups, responsive scale
        - Spawn notifications at bottom-left
 
@@ -35,14 +35,118 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local LP = Players.LocalPlayer
 local PG = LP:WaitForChild("PlayerGui")
 local genv = getgenv()
+local STIVA_BUILD = "2026-12-08-5"
+genv.StivaRakeBuild = STIVA_BUILD
 
 if type(genv.StivaRakeAutoCollectThread) == "thread" then
     pcall(task.cancel, genv.StivaRakeAutoCollectThread)
     genv.StivaRakeAutoCollectThread = nil
 end
 
+if type(genv.StivaRakeFlareThread) == "thread" then
+    pcall(task.cancel, genv.StivaRakeFlareThread)
+    genv.StivaRakeFlareThread = nil
+end
+
+if type(genv.StivaRakeInstantSupplyThread) == "thread" then
+    pcall(task.cancel, genv.StivaRakeInstantSupplyThread)
+    genv.StivaRakeInstantSupplyThread = nil
+end
+
 if type(genv.StivaRakeUnload) == "function" then
     pcall(genv.StivaRakeUnload)
+end
+
+-- Adonis reports every detection through its client-side Detected closure.
+-- Clearing that closure's NetworkClient upvalue keeps detections local, so
+-- the server never receives a kick request. No remote or metatable hooks.
+local adonisBypassState = "missing"
+do
+    local function findAdonisDetected()
+        local getGc = rawget(genv, "getgc") or rawget(getfenv(), "getgc")
+        if type(getGc) ~= "function" then
+            return nil
+        end
+        local okObjects, objects = pcall(getGc, false)
+        if not okObjects or type(objects) ~= "table" then
+            return nil
+        end
+        local fallback = nil
+        for _, candidate in ipairs(objects) do
+            if type(candidate) == "function" then
+                local okConstants, constants = pcall(debug.getconstants, candidate)
+                if okConstants and type(constants) == "table" then
+                    local hasDetected = false
+                    local hasXbox = false
+                    local hasProxyMarker = false
+                    for _, constant in ipairs(constants) do
+                        if constant == "Detected" then
+                            hasDetected = true
+                        elseif constant == " - On Xbox" then
+                            hasXbox = true
+                        elseif constant == "Proxy metaMethod 0xC0BD0" then
+                            hasProxyMarker = true
+                        end
+                    end
+                    if hasProxyMarker then
+                        local okUpvalues, upvalues = pcall(debug.getupvalues, candidate)
+                        if okUpvalues and type(upvalues) == "table" and type(upvalues[1]) == "function" then
+                            local okArity, arity = pcall(debug.info, upvalues[1], "a")
+                            local okSource, source = pcall(debug.info, upvalues[1], "s")
+                            if okArity and arity == 3 and okSource and source == ".Core.Anti" then
+                                return upvalues[1]
+                            end
+                        end
+                    end
+                    if hasDetected and hasXbox and fallback == nil then
+                        local okArity, arity = pcall(debug.info, candidate, "a")
+                        if okArity and arity == 3 then
+                            local okSource, source = pcall(debug.info, candidate, "s")
+                            if okSource and source == ".Core.Anti" then
+                                fallback = candidate
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return fallback
+    end
+
+    local function applyAdonisBypass()
+        local detected = findAdonisDetected()
+        if not detected then
+            return false
+        end
+        local okUpvalues, upvalues = pcall(debug.getupvalues, detected)
+        if not okUpvalues or type(upvalues) ~= "table" then
+            adonisBypassState = "failed"
+            return false
+        end
+        -- In this Adonis build slot 1 is the NetworkClient service. A nil slot
+        -- means a previous execution already applied the bypass.
+        if upvalues[1] == nil then
+            adonisBypassState = "active"
+            return true
+        end
+        if type(upvalues[1]) ~= "userdata" then
+            return false
+        end
+        -- Never read or stringify the proxy userdata. Assigning nil is enough
+        -- to stop Detected from reporting and keeps the anti-tamper check calm.
+        local okSet = pcall(debug.setupvalue, detected, 1, nil)
+        if okSet then
+            adonisBypassState = "active"
+            return true
+        end
+        adonisBypassState = "failed"
+        return false
+    end
+
+    applyAdonisBypass()
+    if adonisBypassState ~= "active" then
+        task.delay(0.75, applyAdonisBypass)
+    end
 end
 
 -- Older builds drew a ring Part around the player. Remove it for good.
@@ -65,6 +169,9 @@ local DEFAULTS = {
     InfiniteNightvision = false,
     AutoCollectScrap = false,
     AutoCollectScrapDuration = 5,
+    AutoCollectFlare = false,
+    InstantOpenSupply = false,
+    HudPosition = "Top Center",
     Fullbright = false,
     NoFog = false,
     EspRake = false,
@@ -121,17 +228,17 @@ CONFIG.AutoCollectScrap = false
 -- The loading feature stays disabled until the main script validates it
 -- (kept as a comment so the executor does not error)
 local C = {
-    bg = Color3.fromRGB(9, 9, 11),
-    bg2 = Color3.fromRGB(16, 16, 20),
-    panel = Color3.fromRGB(22, 22, 27),
-    panel2 = Color3.fromRGB(31, 31, 37),
+    bg = Color3.fromRGB(18, 16, 22),
+    bg2 = Color3.fromRGB(30, 26, 37),
+    panel = Color3.fromRGB(31, 28, 38),
+    panel2 = Color3.fromRGB(42, 38, 50),
     stroke = Color3.fromRGB(255, 255, 255),
     line = Color3.fromRGB(255, 255, 255),
-    accent = Color3.fromRGB(255, 255, 255),
-    accentDark = Color3.fromRGB(145, 145, 155),
-    off = Color3.fromRGB(52, 52, 62),
-    text = Color3.fromRGB(245, 245, 248),
-    subtext = Color3.fromRGB(150, 150, 160),
+    accent = Color3.fromRGB(186, 104, 255),
+    accentDark = Color3.fromRGB(138, 92, 168),
+    off = Color3.fromRGB(62, 57, 70),
+    text = Color3.fromRGB(245, 243, 248),
+    subtext = Color3.fromRGB(150, 143, 160),
     good = Color3.fromRGB(120, 230, 135),
     bad = Color3.fromRGB(235, 110, 110),
     gold = Color3.fromRGB(255, 210, 90),
@@ -147,6 +254,7 @@ local C = {
 local FONT_BOLD = Enum.Font.GothamBold
 local FONT_MED = Enum.Font.GothamMedium
 local FONT = Enum.Font.Gotham
+local FONT_MONO = Enum.Font.Code
 
 local function new(class, props, parent)
     local inst = Instance.new(class)
@@ -161,7 +269,13 @@ local function new(class, props, parent)
     return inst
 end
 
+local ROUND_RADIUS = 8
+
 local function corner(inst, radius)
+    radius = radius or ROUND_RADIUS
+    if radius < ROUND_RADIUS then
+        radius = ROUND_RADIUS
+    end
     return new("UICorner", { CornerRadius = UDim.new(0, radius) }, inst)
 end
 
@@ -206,13 +320,13 @@ end)
 -- Top HUD (stays visible while the menu is minimized)
 ----------------------------------------------------------------
 
-local function makeHudPanel(name, titleText)
+local function makeHudPanel(name, titleText, width)
     local panel = { lastText = nil }
     panel.frame = new("Frame", {
         Name = name,
         AnchorPoint = Vector2.new(0.5, 0),
         Position = UDim2.new(0.5, 0, 0, 10),
-        Size = UDim2.fromOffset(240, 48),
+        Size = UDim2.fromOffset(width or 240, 48),
         BackgroundColor3 = C.bg,
         BackgroundTransparency = 0.12,
         BorderSizePixel = 0,
@@ -241,6 +355,7 @@ local function makeHudPanel(name, titleText)
         TextColor3 = C.text,
         BackgroundTransparency = 1,
         TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
         Position = UDim2.fromOffset(10, 19),
         Size = UDim2.new(1, -20, 0, 16),
     }, panel.frame)
@@ -270,21 +385,46 @@ hud.day = makeHudPanel("DayNight", "DAY / NIGHT")
 hud.volt = makeHudPanel("Voltmeter", "VOLTMETER")
 hud.volt.maxSeen = 0
 hud.volt.nextPower = 0
-hud.rake = makeHudPanel("RakeTracker", "RAKE TRACKER")
+hud.rake = makeHudPanel("RakeTracker", "RAKE TRACKER", 330)
 
 hud.order = { hud.day, hud.volt, hud.rake }
 function hud.layout()
     local y = 10
+    local placement = CONFIG.HudPosition or "Top Center"
     for _, panel in ipairs(hud.order) do
         if panel.frame.Visible then
-            panel.frame.Position = UDim2.new(0.5, 0, 0, y)
+            if placement == "Top Left" then
+                panel.frame.AnchorPoint = Vector2.new(0, 0)
+                panel.frame.Position = UDim2.new(0, 14, 0, y)
+            elseif placement == "Top Right" then
+                panel.frame.AnchorPoint = Vector2.new(1, 0)
+                panel.frame.Position = UDim2.new(1, -14, 0, y)
+            else
+                panel.frame.AnchorPoint = Vector2.new(0.5, 0)
+                panel.frame.Position = UDim2.new(0.5, 0, 0, y)
+            end
             y = y + 54
         end
     end
 end
 
+-- The HUD panels are gameplay overlays; while the menu is open they would
+-- sit on top of the window, so hide them until it is closed again.
+hud.menuOpen = false
+function hud.setMenuOpen(open)
+    hud.menuOpen = open
+    if open then
+        for _, panel in ipairs(hud.order) do
+            panel.frame.Visible = false
+        end
+        if hud.track and hud.track.tracer then
+            hud.track.tracer.Transparency = 1
+        end
+    end
+end
+
 function hud.updateDay()
-    if not CONFIG.DayNight_Show then
+    if not CONFIG.DayNight_Show or hud.menuOpen then
         if hud.day.frame.Visible then
             hud.day.frame.Visible = false
             hud.layout()
@@ -351,7 +491,7 @@ function hud.updateDay()
 end
 
 function hud.updateVolt()
-    if not CONFIG.ShowVoltmeter then
+    if not CONFIG.ShowVoltmeter or hud.menuOpen then
         if hud.volt.frame.Visible then
             hud.volt.frame.Visible = false
             hud.layout()
@@ -453,7 +593,7 @@ function hud.updatePower()
     end
 end
 
-local BASE_W, BASE_H = 600, 440
+local BASE_W, BASE_H = 620, 460
 local uiOpen = false
 local baseScale = 1
 local uiConnections = {}
@@ -490,8 +630,8 @@ local main = new("Frame", {
     Visible = false,
 }, gui)
 
-corner(main, 0)
-stroke(main, C.line, 1, 1.5)
+corner(main, 12)
+stroke(main, C.line, 0.92, 1.2)
 
 local bgGradient = new("UIGradient", {
     Color = ColorSequence.new({
@@ -505,12 +645,22 @@ local uiScale = new("UIScale", {
     Scale = 1,
 }, main)
 
-new("Frame", {
-    Size = UDim2.new(1, 0, 0, 2),
-    BackgroundColor3 = C.text,
-    BackgroundTransparency = 0.78,
+local glow = new("Frame", {
+    Name = "Glow",
+    Size = UDim2.new(1, 0, 0, 190),
+    BackgroundColor3 = C.accent,
     BorderSizePixel = 0,
+    ZIndex = 0,
 }, main)
+corner(glow, 12)
+new("UIGradient", {
+    Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 0.62),
+        NumberSequenceKeypoint.new(0.45, 0.86),
+        NumberSequenceKeypoint.new(1, 1),
+    }),
+    Rotation = 90,
+}, glow)
 
 ----------------------------------------------------------------
 -- Header
@@ -520,133 +670,165 @@ local header = new("Frame", {
     Name = "Header",
     Size = UDim2.new(1, 0, 0, 58),
     BackgroundColor3 = C.panel,
-    BackgroundTransparency = 0.18,
+    BackgroundTransparency = 1,
     BorderSizePixel = 0,
 }, main)
-corner(header, 0)
+corner(header, 12)
 
 new("Frame", {
-    Size = UDim2.new(1, 0, 0, 1),
-    Position = UDim2.new(0, 0, 1, -1),
+    Size = UDim2.new(1, -20, 0, 1),
+    Position = UDim2.new(0, 10, 1, -1),
     BackgroundColor3 = C.line,
-    BackgroundTransparency = 0.84,
+    BackgroundTransparency = 0.9,
     BorderSizePixel = 0,
 }, header)
 
-local logo = new("Frame", {
-    Size = UDim2.fromOffset(32, 32),
-    Position = UDim2.fromOffset(14, 13),
-    BackgroundColor3 = C.panel2,
-    BorderSizePixel = 0,
-}, header)
-corner(logo, 0)
-stroke(logo, C.line, 1, 1.2)
+-- macOS style window controls. They are wired to close / minimize / zoom
+-- later, after those functions exist.
+local function trafficLight(color, x, glyph)
+    local button = new("TextButton", {
+        Text = "",
+        BackgroundColor3 = color,
+        AutoButtonColor = false,
+        BorderSizePixel = 0,
+        Position = UDim2.fromOffset(x, 15),
+        Size = UDim2.fromOffset(13, 13),
+        ZIndex = 4,
+    }, header)
+    corner(button, 6)
 
-new("TextLabel", {
-    Text = "R",
-    Font = FONT_BOLD,
-    TextSize = 15,
-    TextColor3 = C.text,
-    BackgroundTransparency = 1,
-    Size = UDim2.fromScale(1, 1),
-}, logo)
+    local label = new("TextLabel", {
+        Text = glyph,
+        Font = FONT_BOLD,
+        TextSize = 9,
+        TextColor3 = Color3.new(0, 0, 0),
+        TextTransparency = 1,
+        BackgroundTransparency = 1,
+        Size = UDim2.fromScale(1, 1),
+        ZIndex = 5,
+    }, button)
+
+    button.MouseEnter:Connect(function()
+        TweenService:Create(label, TweenInfo.new(0.12), { TextTransparency = 0.35 }):Play()
+    end)
+    button.MouseLeave:Connect(function()
+        TweenService:Create(label, TweenInfo.new(0.12), { TextTransparency = 1 }):Play()
+    end)
+    return button
+end
+
+local closeLight = trafficLight(Color3.fromRGB(255, 95, 87), 14, "×")
+local minLight = trafficLight(Color3.fromRGB(254, 188, 46), 33, "-")
+local zoomLight = trafficLight(Color3.fromRGB(40, 200, 64), 52, "+")
 
 new("TextLabel", {
     Text = "RAKE REMASTERED",
     Font = FONT_BOLD,
-    TextSize = 16,
+    TextSize = 15,
     TextColor3 = C.text,
     BackgroundTransparency = 1,
     TextXAlignment = Enum.TextXAlignment.Left,
-    Position = UDim2.fromOffset(56, 8),
+    Position = UDim2.fromOffset(78, 18),
     Size = UDim2.new(0, 250, 0, 19),
 }, header)
 
-new("TextLabel", {
-    Text = "BY STIVA  •  V2.0",
-    Font = FONT_MED,
-    TextSize = 9,
-    TextColor3 = C.accentDark,
-    BackgroundTransparency = 1,
-    TextXAlignment = Enum.TextXAlignment.Left,
-    Position = UDim2.fromOffset(57, 29),
-    Size = UDim2.new(0, 200, 0, 14),
-}, header)
-
 local statusPill = new("Frame", {
-    Size = UDim2.fromOffset(64, 22),
-    Position = UDim2.new(1, -162, 0, 18),
+    Size = UDim2.fromOffset(78, 16),
+    Position = UDim2.new(1, -250, 0, 21),
     BackgroundColor3 = C.panel2,
-    BackgroundTransparency = 0.12,
+    BackgroundTransparency = 1,
     BorderSizePixel = 0,
 }, header)
 corner(statusPill, 0)
-stroke(statusPill, C.line, 0.86, 1)
+stroke(statusPill, C.line, 1, 1)
 
 local statusDot = new("Frame", {
     Size = UDim2.fromOffset(6, 6),
-    Position = UDim2.fromOffset(10, 8),
+    Position = UDim2.fromOffset(0, 5),
     BackgroundColor3 = C.good,
     BorderSizePixel = 0,
 }, statusPill)
 corner(statusDot, 0)
 
-new("TextLabel", {
+local statusText = new("TextLabel", {
     Text = "READY",
     Font = FONT_BOLD,
-    TextSize = 8,
+    TextSize = 9,
     TextColor3 = C.good,
     BackgroundTransparency = 1,
     TextXAlignment = Enum.TextXAlignment.Left,
-    Position = UDim2.fromOffset(21, 2),
-    Size = UDim2.new(0, 38, 0, 18),
+    Position = UDim2.fromOffset(10, 0),
+    Size = UDim2.new(0, 66, 0, 16),
 }, statusPill)
 
-local keyCap = new("Frame", {
-    Size = UDim2.fromOffset(26, 24),
-    Position = UDim2.new(1, -92, 0, 17),
-    BackgroundColor3 = C.panel2,
-    BackgroundTransparency = 0.15,
-    BorderSizePixel = 0,
-}, header)
-corner(keyCap, 0)
-stroke(keyCap, C.line, 0.8, 1)
+local function setHeaderStatus(text, color)
+    if not statusText or not statusText.Parent then
+        return
+    end
+    statusText.Text = text
+    TweenService:Create(statusText, TweenInfo.new(0.15), { TextColor3 = color }):Play()
+    TweenService:Create(statusDot, TweenInfo.new(0.15), { BackgroundColor3 = color }):Play()
+end
 
-new("TextLabel", {
-    Text = "M",
-    Font = FONT_BOLD,
-    TextSize = 10,
+local keyHint = new("TextLabel", {
+    Text = "RightShift",
+    Font = FONT_MONO,
+    TextSize = 9,
     TextColor3 = C.subtext,
     BackgroundTransparency = 1,
-    Size = UDim2.fromScale(1, 1),
-}, keyCap)
+    TextXAlignment = Enum.TextXAlignment.Right,
+    Position = UDim2.new(1, -166, 0, 22),
+    Size = UDim2.fromOffset(76, 14),
+    Visible = isPC,
+}, header)
+
+local zoomButton = new("TextButton", {
+    Text = "+",
+    Font = FONT_BOLD,
+    TextSize = 13,
+    TextColor3 = C.subtext,
+    BackgroundColor3 = C.panel2,
+    BackgroundTransparency = 1,
+    AutoButtonColor = false,
+    BorderSizePixel = 0,
+    Position = UDim2.new(1, -62, 0, 20),
+    Size = UDim2.fromOffset(20, 18),
+    ZIndex = 6,
+}, header)
+corner(zoomButton, 0)
+
+zoomButton.MouseEnter:Connect(function()
+    TweenService:Create(zoomButton, TweenInfo.new(0.12), { TextColor3 = C.text }):Play()
+end)
+
+zoomButton.MouseLeave:Connect(function()
+    TweenService:Create(zoomButton, TweenInfo.new(0.12), { TextColor3 = C.subtext }):Play()
+end)
 
 local closeButton = new("TextButton", {
     Text = "x",
     Font = FONT_BOLD,
-    TextSize = 14,
+    TextSize = 12,
     TextColor3 = C.subtext,
     BackgroundColor3 = C.panel2,
-    BackgroundTransparency = 0.15,
+    BackgroundTransparency = 1,
     AutoButtonColor = false,
     BorderSizePixel = 0,
-    Position = UDim2.new(1, -58, 0, 16),
-    Size = UDim2.fromOffset(28, 26),
+    Position = UDim2.new(1, -30, 0, 20),
+    Size = UDim2.fromOffset(18, 18),
     ZIndex = 6,
 }, header)
 corner(closeButton, 0)
-stroke(closeButton, C.line, 0.88, 1)
+stroke(closeButton, C.line, 1, 1)
 
 closeButton.MouseEnter:Connect(function()
     TweenService:Create(closeButton, TweenInfo.new(0.12), {
-        BackgroundColor3 = C.bad,
         TextColor3 = C.text,
     }):Play()
 end)
 
 closeButton.MouseLeave:Connect(function()
     TweenService:Create(closeButton, TweenInfo.new(0.12), {
-        BackgroundColor3 = C.panel2,
         TextColor3 = C.subtext,
     }):Play()
 end)
@@ -658,38 +840,95 @@ end)
 local currentTab = "Player"
 local tabBar = new("Frame", {
     Name = "Tabs",
-    Position = UDim2.fromOffset(12, 68),
-    Size = UDim2.new(1, -24, 0, 36),
-    BackgroundColor3 = C.panel2,
-    BackgroundTransparency = 0.12,
+    Position = UDim2.fromOffset(12, 66),
+    Size = UDim2.new(0, 160, 1, -66 - 78),
+    BackgroundTransparency = 1,
     BorderSizePixel = 0,
 }, main)
 corner(tabBar, 0)
-stroke(tabBar, C.line, 0.9, 1)
 
 new("UIPadding", {
-    PaddingLeft = UDim.new(0, 4),
-    PaddingRight = UDim.new(0, 4),
+    PaddingLeft = UDim.new(0, 8),
+    PaddingRight = UDim.new(0, 8),
 }, tabBar)
 
 new("UIListLayout", {
-    FillDirection = Enum.FillDirection.Horizontal,
+    FillDirection = Enum.FillDirection.Vertical,
     HorizontalAlignment = Enum.HorizontalAlignment.Center,
-    VerticalAlignment = Enum.VerticalAlignment.Center,
-    Padding = UDim.new(0, 4),
+    VerticalAlignment = Enum.VerticalAlignment.Top,
+    Padding = UDim.new(0, 2),
     SortOrder = Enum.SortOrder.LayoutOrder,
 }, tabBar)
 
+local profileCard = new("Frame", {
+    Name = "Profile",
+    Position = UDim2.new(0, 12, 1, -66),
+    Size = UDim2.fromOffset(160, 54),
+    BackgroundTransparency = 1,
+}, main)
+
+new("Frame", {
+    Size = UDim2.new(1, -16, 0, 1),
+    Position = UDim2.new(0, 8, 0, 0),
+    BackgroundColor3 = C.line,
+    BackgroundTransparency = 0.88,
+    BorderSizePixel = 0,
+}, profileCard)
+
+local avatar = new("ImageLabel", {
+    Image = "rbxthumb://type=AvatarHeadShot&id=" .. LP.UserId .. "&w=150&h=150",
+    BackgroundColor3 = C.panel2,
+    BorderSizePixel = 0,
+    Position = UDim2.fromOffset(10, 12),
+    Size = UDim2.fromOffset(32, 32),
+}, profileCard)
+corner(avatar, 16)
+avatar.ClipsDescendants = true
+
+new("TextLabel", {
+    Text = LP.DisplayName ~= "" and LP.DisplayName or LP.Name,
+    Font = FONT_BOLD,
+    TextSize = 10,
+    TextColor3 = C.text,
+    BackgroundTransparency = 1,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+    Position = UDim2.fromOffset(50, 12),
+    Size = UDim2.new(1, -58, 0, 14),
+}, profileCard)
+
+new("TextLabel", {
+    Text = "@" .. LP.Name,
+    Font = FONT,
+    TextSize = 9,
+    TextColor3 = C.subtext,
+    BackgroundTransparency = 1,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    TextTruncate = Enum.TextTruncate.AtEnd,
+    Position = UDim2.fromOffset(50, 28),
+    Size = UDim2.new(1, -58, 0, 14),
+}, profileCard)
+
+new("Frame", {
+    Name = "ColumnLine",
+    Position = UDim2.fromOffset(178, 66),
+    Size = UDim2.new(0, 1, 1, -66 - 12),
+    BackgroundColor3 = C.line,
+    BackgroundTransparency = 0.92,
+    BorderSizePixel = 0,
+}, main)
+
 local content = new("Frame", {
     Name = "Content",
-    Position = UDim2.fromOffset(12, 116),
-    Size = UDim2.new(1, -24, 1, -158),
+    Position = UDim2.fromOffset(184, 66),
+    Size = UDim2.new(1, -196, 1, -66 - 12),
     BackgroundTransparency = 1,
     ClipsDescendants = true,
 }, main)
 
 local pages = {}
 local tabButtons = {}
+local tabDecor = {}
 
 local function makePage(name)
     local page = new("ScrollingFrame", {
@@ -722,6 +961,7 @@ end
 local pagePlayer = makePage("Player")
 local pageVisual = makePage("Visual")
 local pageExploit = makePage("Exploit")
+local pageChangelog = makePage("Changelog")
 
 local function selectTab(name, animate)
     if not pages[name] then
@@ -731,10 +971,17 @@ local function selectTab(name, animate)
     for tabName, tabButton in pairs(tabButtons) do
         local active = tabName == name
         TweenService:Create(tabButton, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-            BackgroundColor3 = active and C.accent or C.panel2,
-            BackgroundTransparency = active and 0 or 1,
-            TextColor3 = active and C.bg or C.subtext,
+            TextColor3 = active and C.text or C.subtext,
         }):Play()
+        local decor = tabDecor[tabName]
+        if decor then
+            TweenService:Create(decor.bar, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                BackgroundTransparency = active and 0 or 1,
+            }):Play()
+            TweenService:Create(decor.chevron, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+                TextTransparency = active and 0 or 1,
+            }):Play()
+        end
     end
     for pageName, page in pairs(pages) do
         if pageName == name then
@@ -759,24 +1006,50 @@ local function makeTab(name, order)
         Name = name,
         Text = name:upper(),
         Font = FONT_BOLD,
-        TextSize = 10,
-        TextColor3 = name == currentTab and C.bg or C.subtext,
-        BackgroundColor3 = name == currentTab and C.accent or C.panel2,
-        BackgroundTransparency = name == currentTab and 0 or 1,
+        TextSize = 11,
+        TextColor3 = name == currentTab and C.text or C.subtext,
+        BackgroundColor3 = C.panel2,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
         AutoButtonColor = false,
         BorderSizePixel = 0,
-        Size = UDim2.new(1 / 3, -4, 1, -8),
+        Size = UDim2.new(1, 0, 0, 32),
         LayoutOrder = order,
         ZIndex = 3,
     }, tabBar)
     corner(button, 0)
+    new("UIPadding", {
+        PaddingLeft = UDim.new(0, 14),
+    }, button)
     tabButtons[name] = button
+
+    local accentBar = new("Frame", {
+        Size = UDim2.fromOffset(3, 16),
+        Position = UDim2.fromOffset(0, 8),
+        BackgroundColor3 = C.accent,
+        BackgroundTransparency = name == currentTab and 0 or 1,
+        BorderSizePixel = 0,
+        ZIndex = 4,
+    }, button)
+    corner(accentBar, 2)
+
+    local chevron = new("TextLabel", {
+        Text = ">",
+        Font = FONT_BOLD,
+        TextSize = 12,
+        TextColor3 = C.text,
+        TextTransparency = name == currentTab and 0 or 1,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Center,
+        Position = UDim2.new(1, -22, 0, 8),
+        Size = UDim2.fromOffset(16, 16),
+        ZIndex = 4,
+    }, button)
+    tabDecor[name] = { bar = accentBar, chevron = chevron }
 
     button.MouseEnter:Connect(function()
         if currentTab ~= name then
             TweenService:Create(button, TweenInfo.new(0.1), {
-                BackgroundColor3 = C.panel2,
-                BackgroundTransparency = 0.3,
                 TextColor3 = C.text,
             }):Play()
         end
@@ -785,7 +1058,6 @@ local function makeTab(name, order)
     button.MouseLeave:Connect(function()
         if currentTab ~= name then
             TweenService:Create(button, TweenInfo.new(0.1), {
-                BackgroundTransparency = 1,
                 TextColor3 = C.subtext,
             }):Play()
         end
@@ -797,9 +1069,30 @@ local function makeTab(name, order)
     return button
 end
 
+local function sidebarLabel(text, order)
+    local label = new("TextLabel", {
+        Text = text,
+        Font = FONT_BOLD,
+        TextSize = 8,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Size = UDim2.new(1, -12, 0, 20),
+        LayoutOrder = order,
+    }, tabBar)
+    new("UIPadding", {
+        PaddingLeft = UDim.new(0, 8),
+    }, label)
+    return label
+end
+
+sidebarLabel("MENU", 0)
 makeTab("Player", 1)
 makeTab("Visual", 2)
 makeTab("Exploit", 3)
+makeTab("Changelog", 4)
+
+
 
 ----------------------------------------------------------------
 -- Toggle helpers
@@ -823,9 +1116,9 @@ local function nextOrder()
 end
 
 local function makeSwitch(parent, initial, small)
-    local width = small and 34 or 40
-    local height = small and 18 or 20
-    local knobSize = height - 6
+    local width = small and 38 or 44
+    local height = small and 20 or 24
+    local knobSize = height - 8
 
     local track = new("Frame", {
         Size = UDim2.fromOffset(width, height),
@@ -837,9 +1130,9 @@ local function makeSwitch(parent, initial, small)
     local knob = new("Frame", {
         Size = UDim2.fromOffset(knobSize, knobSize),
         Position = initial
-            and UDim2.fromOffset(width - knobSize - 3, 3)
-            or UDim2.fromOffset(3, 3),
-        BackgroundColor3 = initial and C.bg or C.accentDark,
+            and UDim2.fromOffset(width - knobSize - 4, 4)
+            or UDim2.fromOffset(4, 4),
+        BackgroundColor3 = initial and C.text or C.subtext,
         BorderSizePixel = 0,
     }, track)
     corner(knob, knobSize / 2)
@@ -850,13 +1143,344 @@ local function makeSwitch(parent, initial, small)
         }):Play()
         TweenService:Create(knob, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
             Position = value
-                and UDim2.fromOffset(width - knobSize - 3, 3)
-                or UDim2.fromOffset(3, 3),
-            BackgroundColor3 = value and C.bg or C.accentDark,
+                and UDim2.fromOffset(width - knobSize - 4, 4)
+                or UDim2.fromOffset(4, 4),
+            BackgroundColor3 = value and C.text or C.subtext,
         }):Play()
     end
 
     return track, knob, render
+end
+
+local function makeSlider(page, key, title, minValue, maxValue, step, unit)
+    local height = 58
+    local row = new("Frame", {
+        Size = UDim2.new(1, 0, 0, height),
+        BackgroundColor3 = C.panel2,
+        BackgroundTransparency = 0.55,
+        BorderSizePixel = 0,
+        LayoutOrder = nextOrder(),
+    }, page)
+    corner(row, 0)
+
+    new("TextLabel", {
+        Text = title,
+        Font = FONT_MED,
+        TextSize = 10,
+        TextColor3 = C.text,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Position = UDim2.fromOffset(12, 6),
+        Size = UDim2.new(1, -100, 0, 14),
+        ZIndex = 3,
+    }, row)
+
+    local valueLabel = new("TextLabel", {
+        Text = "",
+        Font = FONT_MONO,
+        TextSize = 10,
+        TextColor3 = C.text,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Right,
+        Position = UDim2.new(1, -82, 0, 6),
+        Size = UDim2.fromOffset(70, 14),
+        ZIndex = 3,
+    }, row)
+
+    local barTrack = new("Frame", {
+        Position = UDim2.fromOffset(12, 35),
+        Size = UDim2.new(1, -24, 0, 6),
+        BackgroundColor3 = C.off,
+        BorderSizePixel = 0,
+        ZIndex = 3,
+    }, row)
+    corner(barTrack, 3)
+
+    local fill = new("Frame", {
+        Size = UDim2.fromScale(0, 1),
+        BackgroundColor3 = C.accent,
+        BorderSizePixel = 0,
+        ZIndex = 4,
+    }, barTrack)
+    corner(fill, 3)
+    new("UIGradient", {
+        Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, Color3.fromRGB(138, 92, 255)),
+            ColorSequenceKeypoint.new(1, Color3.fromRGB(208, 92, 255)),
+        }),
+    }, fill)
+
+    local knob = new("Frame", {
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(0, 0, 0.5, 0),
+        Size = UDim2.fromOffset(12, 12),
+        BackgroundColor3 = C.text,
+        BorderSizePixel = 0,
+        ZIndex = 5,
+    }, barTrack)
+    corner(knob, 6)
+
+    local click = new("TextButton", {
+        Text = "",
+        BackgroundTransparency = 1,
+        AutoButtonColor = false,
+        Position = UDim2.fromOffset(6, 27),
+        Size = UDim2.new(1, -12, 0, 20),
+        ZIndex = 6,
+    }, row)
+
+    local dragging = false
+    local function render()
+        local value = tonumber(CONFIG[key]) or minValue
+        value = math.clamp(value, minValue, maxValue)
+        local alpha = maxValue > minValue and ((value - minValue) / (maxValue - minValue)) or 0
+        TweenService:Create(fill, TweenInfo.new(0.1), { Size = UDim2.fromScale(alpha, 1) }):Play()
+        TweenService:Create(knob, TweenInfo.new(0.1), { Position = UDim2.new(alpha, 0, 0.5, 0) }):Play()
+        valueLabel.Text = tostring(value) .. (unit or "")
+    end
+
+    local function setFromX(x)
+        local width = barTrack.AbsoluteSize.X
+        if width <= 0 then
+            return
+        end
+        local alpha = math.clamp((x - barTrack.AbsolutePosition.X) / width, 0, 1)
+        local raw = minValue + alpha * (maxValue - minValue)
+        local steps = math.floor((raw - minValue) / step + 0.5)
+        local value = math.clamp(minValue + steps * step, minValue, maxValue)
+        CONFIG[key] = value
+        render()
+    end
+
+    click.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            setFromX(input.Position.X)
+        end
+    end)
+    track(UserInputService.InputChanged:Connect(function(input)
+        if dragging
+            and (input.UserInputType == Enum.UserInputType.MouseMovement
+                or input.UserInputType == Enum.UserInputType.Touch) then
+            setFromX(input.Position.X)
+        end
+    end))
+    track(UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end))
+
+    click.MouseEnter:Connect(function()
+        TweenService:Create(row, TweenInfo.new(0.12), { BackgroundTransparency = 0.3 }):Play()
+    end)
+    click.MouseLeave:Connect(function()
+        TweenService:Create(row, TweenInfo.new(0.12), { BackgroundTransparency = 0.55 }):Play()
+    end)
+
+    render()
+    return height
+end
+
+local function makeDropdown(page, key, title, description, options)
+    local headerHeight = 48
+    local optionHeight = 26
+    local card = new("Frame", {
+        Name = "Dropdown_" .. key,
+        Size = UDim2.new(1, 0, 0, headerHeight),
+        BackgroundColor3 = C.panel,
+        BorderSizePixel = 0,
+        ClipsDescendants = true,
+        LayoutOrder = nextOrder(),
+    }, page)
+    corner(card, 0)
+    stroke(card, C.line, 0.92, 1)
+
+    new("Frame", {
+        Size = UDim2.fromOffset(2, 26),
+        Position = UDim2.fromOffset(0, 11),
+        BackgroundColor3 = C.accent,
+        BackgroundTransparency = 0.45,
+        BorderSizePixel = 0,
+    }, card)
+
+    new("TextLabel", {
+        Text = title,
+        Font = FONT_BOLD,
+        TextSize = 12,
+        TextColor3 = C.text,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Position = UDim2.fromOffset(14, 5),
+        Size = UDim2.new(1, -130, 0, 18),
+        ZIndex = 2,
+    }, card)
+
+    new("TextLabel", {
+        Text = description,
+        Font = FONT,
+        TextSize = 9,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        Position = UDim2.fromOffset(14, 24),
+        Size = UDim2.new(1, -130, 0, 16),
+        ZIndex = 2,
+    }, card)
+
+    local valuePill = new("Frame", {
+        Position = UDim2.new(1, -124, 0, 12),
+        Size = UDim2.fromOffset(104, 24),
+        BackgroundColor3 = C.panel2,
+        BorderSizePixel = 0,
+        ZIndex = 3,
+    }, card)
+    corner(valuePill, 12)
+    stroke(valuePill, C.line, 0.82, 1)
+
+    local valueLabel = new("TextLabel", {
+        Text = tostring(CONFIG[key] or (options[1] or "")),
+        Font = FONT_MONO,
+        TextSize = 9,
+        TextColor3 = C.text,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        Position = UDim2.fromOffset(10, 0),
+        Size = UDim2.new(1, -32, 1, 0),
+        ZIndex = 4,
+    }, valuePill)
+
+    local chevron = new("TextLabel", {
+        Text = ">",
+        Font = FONT_BOLD,
+        TextSize = 10,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(1, -13, 0.5, 0),
+        Size = UDim2.fromOffset(14, 14),
+        Rotation = 0,
+        ZIndex = 4,
+    }, valuePill)
+
+    local click = new("TextButton", {
+        Text = "",
+        BackgroundTransparency = 1,
+        AutoButtonColor = false,
+        Size = UDim2.new(1, 0, 0, headerHeight),
+        ZIndex = 5,
+    }, card)
+
+    local optionsFrame = new("Frame", {
+        Position = UDim2.fromOffset(0, headerHeight),
+        Size = UDim2.new(1, 0, 0, 0),
+        BackgroundTransparency = 1,
+        Visible = false,
+        ZIndex = 1,
+    }, card)
+    new("UIPadding", {
+        PaddingLeft = UDim.new(0, 14),
+        PaddingRight = UDim.new(0, 14),
+        PaddingBottom = UDim.new(0, 6),
+    }, optionsFrame)
+    new("UIListLayout", {
+        Padding = UDim.new(0, 2),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    }, optionsFrame)
+
+    local expanded = false
+    local setExpanded
+    local function renderOptions()
+        for _, child in ipairs(optionsFrame:GetChildren()) do
+            if child:IsA("GuiObject") then
+                child:Destroy()
+            end
+        end
+        for index, option in ipairs(options) do
+            local selected = CONFIG[key] == option
+            local optionButton = new("TextButton", {
+                Text = option,
+                Font = selected and FONT_BOLD or FONT_MED,
+                TextSize = 10,
+                TextColor3 = selected and C.bg or C.text,
+                BackgroundColor3 = selected and C.accent or C.panel2,
+                BackgroundTransparency = selected and 0 or 0.55,
+                TextXAlignment = Enum.TextXAlignment.Left,
+                AutoButtonColor = false,
+                BorderSizePixel = 0,
+                Size = UDim2.new(1, 0, 0, optionHeight),
+                LayoutOrder = index,
+                ZIndex = 2,
+            }, optionsFrame)
+            corner(optionButton, 0)
+            new("UIPadding", {
+                PaddingLeft = UDim.new(0, 10),
+            }, optionButton)
+            optionButton.MouseButton1Click:Connect(function()
+                CONFIG[key] = option
+                valueLabel.Text = option
+                setExpanded(false)
+                renderOptions()
+                if hud and hud.layout then
+                    pcall(hud.layout)
+                end
+            end)
+            optionButton.MouseEnter:Connect(function()
+                if not selected then
+                    TweenService:Create(optionButton, TweenInfo.new(0.1), {
+                        BackgroundTransparency = 0.3,
+                    }):Play()
+                end
+            end)
+            optionButton.MouseLeave:Connect(function()
+                if not selected then
+                    TweenService:Create(optionButton, TweenInfo.new(0.1), {
+                        BackgroundTransparency = 0.55,
+                    }):Play()
+                end
+            end)
+        end
+    end
+
+    function setExpanded(value)
+        expanded = value
+        if value then
+            optionsFrame.Visible = true
+        end
+        TweenService:Create(card, TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            Size = UDim2.new(1, 0, 0, headerHeight + (value and (#options * (optionHeight + 2) + 6) or 0)),
+        }):Play()
+        TweenService:Create(chevron, TweenInfo.new(0.18), {
+            Rotation = value and 90 or 0,
+            TextColor3 = value and C.text or C.subtext,
+        }):Play()
+        if not value then
+            task.delay(0.2, function()
+                if not expanded and optionsFrame and optionsFrame.Parent then
+                    optionsFrame.Visible = false
+                end
+            end)
+        end
+    end
+
+    click.MouseEnter:Connect(function()
+        TweenService:Create(card, TweenInfo.new(0.12), { BackgroundColor3 = C.panel2 }):Play()
+    end)
+    click.MouseLeave:Connect(function()
+        TweenService:Create(card, TweenInfo.new(0.12), { BackgroundColor3 = C.panel }):Play()
+    end)
+    click.MouseButton1Click:Connect(function()
+        if not expanded then
+            renderOptions()
+        end
+        setExpanded(not expanded)
+    end)
+
+    return card
 end
 
 local function makeToggle(page, key, title, description)
@@ -867,14 +1491,15 @@ local function makeToggle(page, key, title, description)
         LayoutOrder = nextOrder(),
     }, page)
     corner(row, 0)
-    stroke(row, C.line, 0.88, 1)
+    stroke(row, C.line, 0.92, 1)
 
-    new("Frame", {
+    local accentBar = new("Frame", {
         Size = UDim2.fromOffset(2, 26),
         Position = UDim2.fromOffset(0, 11),
-        BackgroundColor3 = C.accent,
-        BackgroundTransparency = 0.45,
+        BackgroundColor3 = CONFIG[key] and C.accent or C.off,
+        BackgroundTransparency = CONFIG[key] and 0.08 or 0.62,
         BorderSizePixel = 0,
+        Visible = false,
     }, row)
 
     new("TextLabel", {
@@ -914,8 +1539,15 @@ local function makeToggle(page, key, title, description)
     local switchTrack, switchKnob, renderSwitch = makeSwitch(switchButton, CONFIG[key])
     switchTrack.Position = UDim2.fromOffset(6, 5)
     switchTrack.ZIndex = 2
-    renderSwitch(CONFIG[key])
-    toggleRenderers[key] = renderSwitch
+    local function renderState(value)
+        renderSwitch(value)
+        TweenService:Create(accentBar, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            BackgroundColor3 = value and C.accent or C.off,
+            BackgroundTransparency = value and 0.08 or 0.62,
+        }):Play()
+    end
+    toggleRenderers[key] = renderState
+    renderState(CONFIG[key])
 
     local click = new("TextButton", {
         Text = "",
@@ -927,7 +1559,7 @@ local function makeToggle(page, key, title, description)
 
     local function toggle()
         CONFIG[key] = not CONFIG[key]
-        renderSwitch(CONFIG[key])
+        refreshToggle(key)
         if refreshAll then
             refreshAll()
         end
@@ -953,44 +1585,38 @@ local function makeToggle(page, key, title, description)
 end
 
 local function makeCollapsibleGroup(page, title, description)
-    local headerHeight = 52
+    local headerHeight = 28
     local card = new("Frame", {
         Name = "Group_" .. title,
         Size = UDim2.new(1, 0, 0, headerHeight),
         BackgroundColor3 = C.panel,
+        BackgroundTransparency = 1,
         BorderSizePixel = 0,
         ClipsDescendants = false,
         LayoutOrder = nextOrder(),
     }, page)
     corner(card, 0)
-    stroke(card, C.line, 0.8, 1.1)
-
-    new("Frame", {
-        Size = UDim2.fromOffset(2, 30),
-        Position = UDim2.fromOffset(0, 11),
-        BackgroundColor3 = C.accent,
-        BackgroundTransparency = 0.3,
-        BorderSizePixel = 0,
-    }, card)
+    stroke(card, C.line, 1, 1)
 
     new("TextLabel", {
         Text = title,
         Font = FONT_BOLD,
-        TextSize = 12,
-        TextColor3 = C.text,
+        TextSize = 10,
+        TextColor3 = C.subtext,
         BackgroundTransparency = 1,
         TextXAlignment = Enum.TextXAlignment.Left,
-        Position = UDim2.fromOffset(14, 7),
-        Size = UDim2.new(1, -88, 0, 18),
+        Position = UDim2.fromOffset(14, 6),
+        Size = UDim2.new(1, -60, 0, 16),
         ZIndex = 2,
     }, card)
 
     new("TextLabel", {
-        Text = description,
+        Text = "",
         Font = FONT,
         TextSize = 9,
         TextColor3 = C.subtext,
         BackgroundTransparency = 1,
+        Visible = false,
         TextXAlignment = Enum.TextXAlignment.Left,
         TextTruncate = Enum.TextTruncate.AtEnd,
         Position = UDim2.fromOffset(14, 27),
@@ -1007,10 +1633,24 @@ local function makeCollapsibleGroup(page, title, description)
         TextXAlignment = Enum.TextXAlignment.Center,
         TextYAlignment = Enum.TextYAlignment.Center,
         AnchorPoint = Vector2.new(0.5, 0.5),
-        Position = UDim2.new(1, -30, 0, headerHeight / 2),
-        Size = UDim2.fromOffset(22, 22),
+        Position = UDim2.new(1, -20, 0, headerHeight / 2),
+        Size = UDim2.fromOffset(16, 16),
         Rotation = 0,
         ZIndex = 3,
+    }, card)
+
+    local countLabel = new("TextLabel", {
+        Text = "",
+        Font = FONT_BOLD,
+        TextSize = 9,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Right,
+        AnchorPoint = Vector2.new(1, 0.5),
+        Position = UDim2.new(1, -58, 0, headerHeight / 2),
+        Size = UDim2.fromOffset(18, 16),
+        ZIndex = 3,
+        Visible = false,
     }, card)
 
     local click = new("TextButton", {
@@ -1033,8 +1673,8 @@ local function makeCollapsibleGroup(page, title, description)
     new("UIPadding", {
         PaddingTop = UDim.new(0, 1),
         PaddingBottom = UDim.new(0, 1),
-        PaddingLeft = UDim.new(0, 6),
-        PaddingRight = UDim.new(0, 2),
+        PaddingLeft = UDim.new(0, 4),
+        PaddingRight = UDim.new(0, 4),
     }, body)
     new("UIListLayout", {
         Padding = UDim.new(0, 7),
@@ -1045,6 +1685,13 @@ local function makeCollapsibleGroup(page, title, description)
     local function setExpanded(value)
         expanded = value
         if value then
+            local count = 0
+            for _, child in ipairs(body:GetChildren()) do
+                if child:IsA("GuiObject") and child.Visible then
+                    count = count + 1
+                end
+            end
+            countLabel.Text = tostring(count)
             body.Visible = true
             body.Size = UDim2.new(1, 0, 0, 0)
             body.AutomaticSize = Enum.AutomaticSize.Y
@@ -1210,14 +1857,15 @@ local function makeEspCard(page, title, description, key, options, order, hideSw
         LayoutOrder = order or nextOrder(),
     }, page)
     corner(card, 0)
-    stroke(card, C.line, 0.88, 1)
+    stroke(card, C.line, 0.92, 1)
 
-    new("Frame", {
+    local accentBar = new("Frame", {
         Size = UDim2.fromOffset(2, 28),
         Position = UDim2.fromOffset(0, 11),
-        BackgroundColor3 = C.accent,
-        BackgroundTransparency = 0.45,
+        BackgroundColor3 = CONFIG[key] and C.accent or C.off,
+        BackgroundTransparency = CONFIG[key] and 0.08 or 0.62,
         BorderSizePixel = 0,
+        Visible = false,
     }, card)
 
     new("TextLabel", {
@@ -1280,8 +1928,15 @@ local function makeEspCard(page, title, description, key, options, order, hideSw
     local switchTrack, switchKnob, renderSwitch = makeSwitch(switchButton, CONFIG[key])
     switchTrack.Position = UDim2.fromOffset(4, 5)
     switchTrack.ZIndex = 2
-    renderSwitch(CONFIG[key])
-    toggleRenderers[key] = renderSwitch
+    local function renderState(value)
+        renderSwitch(value)
+        TweenService:Create(accentBar, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            BackgroundColor3 = value and C.accent or C.off,
+            BackgroundTransparency = value and 0.08 or 0.62,
+        }):Play()
+    end
+    toggleRenderers[key] = renderState
+    renderState(CONFIG[key])
 
     if hideSwitch then
         switchButton.Visible = false
@@ -1356,8 +2011,8 @@ local function makeEspCard(page, title, description, key, options, order, hideSw
         }, optionRow)
 
         local optionSwitch = new("Frame", {
-            Size = UDim2.fromOffset(34, 18),
-            Position = UDim2.new(1, -44, 0.5, -9),
+            Size = UDim2.fromOffset(38, 20),
+            Position = UDim2.new(1, -48, 0.5, -10),
             BackgroundColor3 = CONFIG[option.key] and C.accent or C.off,
             BorderSizePixel = 0,
             ZIndex = 3,
@@ -1367,9 +2022,9 @@ local function makeEspCard(page, title, description, key, options, order, hideSw
         local optionKnob = new("Frame", {
             Size = UDim2.fromOffset(12, 12),
             Position = CONFIG[option.key]
-                and UDim2.fromOffset(19, 3)
-                or UDim2.fromOffset(3, 3),
-            BackgroundColor3 = CONFIG[option.key] and C.bg or C.accentDark,
+                and UDim2.fromOffset(22, 4)
+                or UDim2.fromOffset(4, 4),
+            BackgroundColor3 = CONFIG[option.key] and C.text or C.subtext,
             BorderSizePixel = 0,
             ZIndex = 4,
         }, optionSwitch)
@@ -1386,8 +2041,8 @@ local function makeEspCard(page, title, description, key, options, order, hideSw
                 BackgroundColor3 = on and C.accent or C.off,
             }):Play()
             TweenService:Create(optionKnob, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-                Position = on and UDim2.fromOffset(19, 3) or UDim2.fromOffset(3, 3),
-                BackgroundColor3 = on and C.bg or C.accentDark,
+                Position = on and UDim2.fromOffset(22, 4) or UDim2.fromOffset(4, 4),
+                BackgroundColor3 = on and C.text or C.subtext,
             }):Play()
         end
 
@@ -1432,7 +2087,7 @@ local function makeEspCard(page, title, description, key, options, order, hideSw
 
     local function toggleMaster()
         CONFIG[key] = not CONFIG[key]
-        renderSwitch(CONFIG[key])
+        refreshToggle(key)
         if refreshAll then
             refreshAll()
         end
@@ -1443,12 +2098,15 @@ local function makeEspCard(page, title, description, key, options, order, hideSw
     return card
 end
 
+local auraUi = {}
+
 local function makeAuraCard(page)
     local key = "StunstickAura"
     local headerHeight = 52
     local rowHeight = 28
     local gap = 4
-    local optionHeight = rowHeight + 11
+    local statusHeight = 22
+    local optionHeight = rowHeight + gap + statusHeight + 11
 
     local card = new("Frame", {
         Name = "StunstickAuraCard",
@@ -1459,14 +2117,15 @@ local function makeAuraCard(page)
         LayoutOrder = nextOrder(),
     }, page)
     corner(card, 0)
-    stroke(card, C.line, 0.88, 1)
+    stroke(card, C.line, 0.92, 1)
 
-    new("Frame", {
+    local accentBar = new("Frame", {
         Size = UDim2.fromOffset(2, 28),
         Position = UDim2.fromOffset(0, 11),
-        BackgroundColor3 = C.accent,
-        BackgroundTransparency = 0.45,
+        BackgroundColor3 = CONFIG[key] and C.accent or C.off,
+        BackgroundTransparency = CONFIG[key] and 0.08 or 0.62,
         BorderSizePixel = 0,
+        Visible = false,
     }, card)
 
     new("TextLabel", {
@@ -1482,7 +2141,7 @@ local function makeAuraCard(page)
     }, card)
 
     new("TextLabel", {
-        Text = "Passive hits while the Rake is nearby. No range limit, no visual ring.",
+        Text = "Passive StunStick hits on the Rake. No swing, no ring.",
         Font = FONT,
         TextSize = 9,
         TextColor3 = C.subtext,
@@ -1529,12 +2188,20 @@ local function makeAuraCard(page)
     local switchTrack, switchKnob, renderSwitch = makeSwitch(switchButton, CONFIG[key])
     switchTrack.Position = UDim2.fromOffset(4, 5)
     switchTrack.ZIndex = 2
-    renderSwitch(CONFIG[key])
+    local function renderState(value)
+        renderSwitch(value)
+        TweenService:Create(accentBar, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            BackgroundColor3 = value and C.accent or C.off,
+            BackgroundTransparency = value and 0.08 or 0.62,
+        }):Play()
+    end
+    toggleRenderers[key] = renderState
+    renderState(CONFIG[key])
 
     local optionsFrame = new("Frame", {
         Name = "Options",
         Position = UDim2.fromOffset(0, headerHeight),
-        Size = UDim2.new(1, 0, 0, rowHeight + 11),
+        Size = UDim2.new(1, 0, 0, optionHeight),
         BackgroundTransparency = 1,
         Visible = false,
         ZIndex = 1,
@@ -1575,8 +2242,8 @@ local function makeAuraCard(page)
     }, autoRow)
 
     local autoSwitch = new("Frame", {
-        Size = UDim2.fromOffset(34, 18),
-        Position = UDim2.new(1, -44, 0.5, -9),
+        Size = UDim2.fromOffset(38, 20),
+        Position = UDim2.new(1, -48, 0.5, -10),
         BackgroundColor3 = CONFIG.StunstickAura_Auto and C.accent or C.off,
         BorderSizePixel = 0,
         ZIndex = 3,
@@ -1586,9 +2253,9 @@ local function makeAuraCard(page)
     local autoKnob = new("Frame", {
         Size = UDim2.fromOffset(12, 12),
         Position = CONFIG.StunstickAura_Auto
-            and UDim2.fromOffset(19, 3)
-            or UDim2.fromOffset(3, 3),
-        BackgroundColor3 = CONFIG.StunstickAura_Auto and C.bg or C.accentDark,
+            and UDim2.fromOffset(22, 4)
+            or UDim2.fromOffset(4, 4),
+        BackgroundColor3 = CONFIG.StunstickAura_Auto and C.text or C.subtext,
         BorderSizePixel = 0,
         ZIndex = 4,
     }, autoSwitch)
@@ -1600,8 +2267,8 @@ local function makeAuraCard(page)
             BackgroundColor3 = on and C.accent or C.off,
         }):Play()
         TweenService:Create(autoKnob, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
-            Position = on and UDim2.fromOffset(19, 3) or UDim2.fromOffset(3, 3),
-            BackgroundColor3 = on and C.bg or C.accentDark,
+            Position = on and UDim2.fromOffset(22, 4) or UDim2.fromOffset(4, 4),
+            BackgroundColor3 = on and C.text or C.subtext,
         }):Play()
     end
 
@@ -1612,6 +2279,41 @@ local function makeAuraCard(page)
             refreshAll()
         end
     end)
+
+    local statusRow = new("Frame", {
+        BackgroundColor3 = C.panel2,
+        BackgroundTransparency = 0.55,
+        BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, statusHeight),
+        LayoutOrder = 2,
+        ZIndex = 2,
+    }, optionsFrame)
+    corner(statusRow, 0)
+
+    new("TextLabel", {
+        Text = "Status",
+        Font = FONT_MED,
+        TextSize = 10,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Position = UDim2.fromOffset(10, 0),
+        Size = UDim2.new(0, 50, 1, 0),
+        ZIndex = 3,
+    }, statusRow)
+
+    auraUi.status = new("TextLabel", {
+        Text = "STANDBY",
+        Font = FONT_BOLD,
+        TextSize = 10,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Right,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        Position = UDim2.fromOffset(60, 0),
+        Size = UDim2.new(1, -70, 1, 0),
+        ZIndex = 3,
+    }, statusRow)
 
     local expanded = false
     local function setExpanded(value)
@@ -1653,11 +2355,182 @@ local function makeAuraCard(page)
     end)
     switchButton.MouseButton1Click:Connect(function()
         CONFIG[key] = not CONFIG[key]
-        renderSwitch(CONFIG[key])
+        refreshToggle(key)
         if refreshAll then
             refreshAll()
         end
     end)
+
+    return card
+end
+
+-- A collapsible option card: header with a master switch and a ">" that
+-- reveals custom rows (duration, mode, ...). buildOptions creates the rows and
+-- returns their total height.
+local function makeOptionCard(page, key, title, description, buildOptions)
+    local headerHeight = 52
+    local card = new("Frame", {
+        Name = "Option_" .. key,
+        Size = UDim2.new(1, 0, 0, headerHeight),
+        BackgroundColor3 = C.panel,
+        BorderSizePixel = 0,
+        ClipsDescendants = true,
+        LayoutOrder = nextOrder(),
+    }, page)
+    corner(card, 0)
+    stroke(card, C.line, 0.92, 1)
+
+    local accentBar = new("Frame", {
+        Size = UDim2.fromOffset(2, 28),
+        Position = UDim2.fromOffset(0, 11),
+        BackgroundColor3 = CONFIG[key] and C.accent or C.off,
+        BackgroundTransparency = CONFIG[key] and 0.08 or 0.62,
+        BorderSizePixel = 0,
+        Visible = false,
+    }, card)
+
+    new("TextLabel", {
+        Text = title,
+        Font = FONT_BOLD,
+        TextSize = 12,
+        TextColor3 = C.text,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Position = UDim2.fromOffset(14, 6),
+        Size = UDim2.new(1, -134, 0, 18),
+        ZIndex = 2,
+    }, card)
+
+    new("TextLabel", {
+        Text = description,
+        Font = FONT,
+        TextSize = 9,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        Position = UDim2.fromOffset(14, 26),
+        Size = UDim2.new(1, -134, 0, 16),
+        ZIndex = 2,
+    }, card)
+
+    local chevron = new("TextLabel", {
+        Text = ">",
+        Font = FONT_BOLD,
+        TextSize = 14,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Center,
+        TextYAlignment = Enum.TextYAlignment.Center,
+        AnchorPoint = Vector2.new(0.5, 0.5),
+        Position = UDim2.new(1, -82, 0, headerHeight / 2),
+        Size = UDim2.fromOffset(20, 20),
+        Rotation = 0,
+        ZIndex = 3,
+    }, card)
+
+    local headerClick = new("TextButton", {
+        Text = "",
+        BackgroundTransparency = 1,
+        AutoButtonColor = false,
+        Size = UDim2.new(1, -58, 0, headerHeight),
+        ZIndex = 5,
+    }, card)
+
+    local switchButton = new("TextButton", {
+        Text = "",
+        BackgroundTransparency = 1,
+        AutoButtonColor = false,
+        Position = UDim2.new(1, -54, 0, 11),
+        Size = UDim2.fromOffset(46, 30),
+        ZIndex = 8,
+    }, card)
+
+    local switchTrack, switchKnob, renderSwitch = makeSwitch(switchButton, CONFIG[key])
+    switchTrack.Position = UDim2.fromOffset(4, 5)
+    switchTrack.ZIndex = 2
+
+    local optionsFrame = new("Frame", {
+        Name = "Options",
+        Position = UDim2.fromOffset(0, headerHeight),
+        Size = UDim2.new(1, 0, 0, 0),
+        BackgroundTransparency = 1,
+        Visible = false,
+        ZIndex = 1,
+    }, card)
+    new("UIPadding", {
+        PaddingTop = UDim.new(0, 5),
+        PaddingBottom = UDim.new(0, 6),
+        PaddingLeft = UDim.new(0, 14),
+        PaddingRight = UDim.new(0, 14),
+    }, optionsFrame)
+    new("UIListLayout", {
+        Padding = UDim.new(0, 4),
+        SortOrder = Enum.SortOrder.LayoutOrder,
+    }, optionsFrame)
+
+    local contentHeight = 0
+    if buildOptions then
+        contentHeight = buildOptions(optionsFrame) or 0
+    end
+    local optionHeight = contentHeight + 11
+    optionsFrame.Size = UDim2.new(1, 0, 0, optionHeight)
+
+    local expanded = false
+    local function setExpanded(value)
+        expanded = value
+        if value then
+            optionsFrame.Visible = true
+        end
+        TweenService:Create(card, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            Size = UDim2.new(1, 0, 0, headerHeight + (value and optionHeight or 0)),
+        }):Play()
+        TweenService:Create(chevron, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            Rotation = value and 90 or 0,
+            TextColor3 = value and C.text or C.subtext,
+        }):Play()
+        if not value then
+            task.delay(0.24, function()
+                if not expanded and optionsFrame and optionsFrame.Parent then
+                    optionsFrame.Visible = false
+                end
+            end)
+        end
+    end
+
+    headerClick.MouseEnter:Connect(function()
+        TweenService:Create(card, TweenInfo.new(0.12), { BackgroundColor3 = C.panel2 }):Play()
+    end)
+    headerClick.MouseLeave:Connect(function()
+        TweenService:Create(card, TweenInfo.new(0.12), { BackgroundColor3 = C.panel }):Play()
+    end)
+    switchButton.MouseEnter:Connect(function()
+        TweenService:Create(card, TweenInfo.new(0.12), { BackgroundColor3 = C.panel2 }):Play()
+    end)
+    switchButton.MouseLeave:Connect(function()
+        TweenService:Create(card, TweenInfo.new(0.12), { BackgroundColor3 = C.panel }):Play()
+    end)
+
+    headerClick.MouseButton1Click:Connect(function()
+        setExpanded(not expanded)
+    end)
+    switchButton.MouseButton1Click:Connect(function()
+        CONFIG[key] = not CONFIG[key]
+        refreshToggle(key)
+        if refreshAll then
+            refreshAll()
+        end
+    end)
+
+    local function renderState(value)
+        renderSwitch(value)
+        TweenService:Create(accentBar, TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+            BackgroundColor3 = value and C.accent or C.off,
+            BackgroundTransparency = value and 0.08 or 0.62,
+        }):Play()
+    end
+    toggleRenderers[key] = renderState
+    renderState(CONFIG[key])
 
     return card
 end
@@ -1676,6 +2549,20 @@ do
     makeToggle(group.body, "NoJumpCooldown", "No Jump Cooldown", "Removes the game's jump delay and jump stamina cost.")
     makeToggle(group.body, "InfiniteJump", "Infinite Jump", "Press jump again in mid-air to keep climbing.")
     makeToggle(group.body, "NoFallDamage", "No Fall Damage", "Keeps the fall animation but blocks the damage request.")
+end
+
+do
+    local group = makeCollapsibleGroup(
+        pagePlayer,
+        "TROLL",
+        "Troll utilities."
+    )
+    makeInfoCard(
+        group.body,
+        "TROLL",
+        "No troll options yet. This group is reserved for future ideas.",
+        C.orange
+    )
 end
 
 ----------------------------------------------------------------
@@ -1758,6 +2645,7 @@ do
         { key = "RakeTracker_Blood", label = "Show Blood Hour" },
         { key = "RakeTracker_Enrage", label = "Show Enrage Meter" },
     }, nil, true)
+    makeDropdown(group.body, "HudPosition", "HUD POSITION", "Where the live HUD panels sit on screen.", { "Top Center", "Top Left", "Top Right" })
 end
 
 ----------------------------------------------------------------
@@ -1773,7 +2661,7 @@ do
     makeAuraCard(group.body)
     makeToggle(group.body, "AntiTrap", "Anti Trap", "Blocks trap effects and camera lock, then auto-releases you on contact.")
     makeToggle(group.body, "InfiniteNightvision", "Infinite Nightvision", "Keeps the game's NVG bar full and stops battery drain.")
-    makeToggle(group.body, "InstantKillRake", "Instant Kill Rake", "Kills the Rake instantly when it touches any trap.")
+    makeToggle(group.body, "InstantKillRake", "Instant Kill Rake", "Automatically uses the StunStick when the Rake is caught in a trap. No swing or hitbox.")
 end
 
 -- Collect group: new group for scrap collection
@@ -1781,100 +2669,24 @@ do
     local group = makeCollapsibleGroup(
         pageExploit,
         "COLLECT",
-        "Scrap collection utilities."
+        "Scrap and flare collection utilities."
     )
-    makeToggle(group.body, "AutoCollectScrap", "Auto Collect Scrap", "Teleports to scrap and collects it automatically.")
+    makeOptionCard(group.body, "AutoCollectScrap", "AUTO COLLECT SCRAP",
+        "Teleports to scrap and collects it automatically.", function(optionsFrame)
     
-    -- Duration display row (label only, not a toggle)
-    local durationRow = new("Frame", {
-        Size = UDim2.new(1, 0, 0, 48),
-        BackgroundColor3 = C.panel,
-        BorderSizePixel = 0,
-        LayoutOrder = nextOrder(),
-    }, group.body)
-    corner(durationRow, 0)
-    stroke(durationRow, C.line, 0.88, 1)
-    
-    -- Accent bar (same style as toggles)
-    new("Frame", {
-        Size = UDim2.fromOffset(2, 26),
-        Position = UDim2.fromOffset(0, 11),
-        BackgroundColor3 = C.accent,
-        BackgroundTransparency = 0.45,
-        BorderSizePixel = 0,
-    }, durationRow)
-
-    -- Duration title
-    new("TextLabel", {
-        Text = "Duration",
-        Font = FONT_BOLD,
-        TextSize = 12,
-        TextColor3 = C.text,
-        BackgroundTransparency = 1,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        Position = UDim2.fromOffset(14, 5),
-        Size = UDim2.new(1, -78, 0, 18),
-        ZIndex = 2,
-    }, durationRow)
-
-    new("TextLabel", {
-        Text = "Click the number to change it.",
-        Font = FONT,
-        TextSize = 9,
-        TextColor3 = C.subtext,
-        BackgroundTransparency = 1,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        Position = UDim2.fromOffset(14, 24),
-        Size = UDim2.new(1, -78, 0, 16),
-        ZIndex = 2,
-    }, durationRow)
-
-    -- Duration number display (number only, not an on/off switch)
-    local durationValue = new("TextLabel", {
-        Text = tostring(CONFIG.AutoCollectScrapDuration or 5) .. "s",
-        Font = FONT_BOLD,
-        TextSize = 13,
-        TextColor3 = C.gold,
-        BackgroundTransparency = 1,
-        TextXAlignment = Enum.TextXAlignment.Right,
-        Position = UDim2.new(1, -58, 0, 0),
-        Size = UDim2.fromOffset(48, 48),
-        ZIndex = 3,
-    }, durationRow)
-
-    -- Invisible button over the number so the click always registers
-    local durationClick = new("TextButton", {
-        Text = "",
-        BackgroundTransparency = 1,
-        AutoButtonColor = false,
-        Position = UDim2.new(1, -78, 0, 0),
-        Size = UDim2.fromOffset(78, 48),
-        ZIndex = 4,
-    }, durationRow)
-
-    local durationCycle = { 5, 10, 15, 30 }
-    local durationIndex = 1
-    for index, value in ipairs(durationCycle) do
-        if value == CONFIG.AutoCollectScrapDuration then
-            durationIndex = index
-            break
-        end
-    end
-    durationClick.MouseButton1Click:Connect(function()
-        durationIndex = durationIndex + 1
-        if durationIndex > #durationCycle then
-            durationIndex = 1
-        end
-        CONFIG.AutoCollectScrapDuration = durationCycle[durationIndex]
-        durationValue.Text = tostring(CONFIG.AutoCollectScrapDuration) .. "s"
+    return makeSlider(optionsFrame, "AutoCollectScrapDuration", "Duration", 5, 30, 5, "s")
     end)
+    makeToggle(group.body, "AutoCollectFlare", "Auto Collect Flare Gun", "Teleports to a spawned flare gun, takes it, then teleports back.")
+end
 
-    durationClick.MouseEnter:Connect(function()
-        TweenService:Create(durationRow, TweenInfo.new(0.12), { BackgroundColor3 = C.panel2 }):Play()
-    end)
-    durationClick.MouseLeave:Connect(function()
-        TweenService:Create(durationRow, TweenInfo.new(0.12), { BackgroundColor3 = C.panel }):Play()
-    end)
+-- Map group: supplybox interaction shortcuts
+do
+    local group = makeCollapsibleGroup(
+        pageExploit,
+        "MAP",
+        "Map interaction shortcuts."
+    )
+    makeToggle(group.body, "InstantOpenSupply", "Open Instant Supplybox", "Opens a nearby supply crate instantly and reveals its items.")
 end
 
 -- Auto Collect Scrap: activation loop is defined at the bottom of the
@@ -1927,38 +2739,51 @@ do
 end
 
 ----------------------------------------------------------------
--- Footer
+-- Changelog tab
 ----------------------------------------------------------------
 
-new("Frame", {
-    Size = UDim2.new(1, -28, 0, 1),
-    Position = UDim2.new(0, 14, 1, -38),
-    BackgroundColor3 = C.line,
-    BackgroundTransparency = 0.86,
-    BorderSizePixel = 0,
-}, main)
+do
+    local card = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 168),
+        BackgroundColor3 = C.panel,
+        BorderSizePixel = 0,
+        LayoutOrder = nextOrder(),
+    }, pageChangelog)
+    corner(card, 0)
+    stroke(card, C.line, 0.92, 1)
 
-new("TextLabel", {
-    Text = "M  toggle  •  drag header to move",
-    Font = FONT,
-    TextSize = 9,
-    TextColor3 = C.subtext,
-    BackgroundTransparency = 1,
-    TextXAlignment = Enum.TextXAlignment.Left,
-    Position = UDim2.new(0, 14, 1, -28),
-    Size = UDim2.new(0.7, 0, 0, 18),
-}, main)
+    new("Frame", {
+        Size = UDim2.fromOffset(2, 28),
+        Position = UDim2.fromOffset(0, 11),
+        BackgroundColor3 = C.accent,
+        BackgroundTransparency = 0.2,
+        BorderSizePixel = 0,
+    }, card)
 
-new("TextLabel", {
-    Text = "STIVA  •  V2.0",
-    Font = FONT_BOLD,
-    TextSize = 9,
-    TextColor3 = C.accentDark,
-    BackgroundTransparency = 1,
-    TextXAlignment = Enum.TextXAlignment.Right,
-    Position = UDim2.new(0.7, 0, 1, -28),
-    Size = UDim2.new(0.3, -14, 0, 18),
-}, main)
+    new("TextLabel", {
+        Text = "Update 1.1",
+        Font = FONT_BOLD,
+        TextSize = 13,
+        TextColor3 = C.text,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Position = UDim2.fromOffset(14, 8),
+        Size = UDim2.new(1, -28, 0, 18),
+    }, card)
+
+    new("TextLabel", {
+        Text = "• New UI\n• Added Bypass Adonis\n• Added Instant Open Supplybox\n• Added Auto Collect Flare Gun\n• Improved All Visuals\n• Improved Infinite Stamina\n• Improved Stunstick Aura",
+        Font = FONT,
+        TextSize = 10,
+        TextColor3 = C.subtext,
+        BackgroundTransparency = 1,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextYAlignment = Enum.TextYAlignment.Top,
+        TextWrapped = true,
+        Position = UDim2.fromOffset(14, 34),
+        Size = UDim2.new(1, -28, 0, 124),
+    }, card)
+end
 
 ----------------------------------------------------------------
 -- Mini button and open / close
@@ -1966,9 +2791,9 @@ new("TextLabel", {
 
 local mini = new("TextButton", {
     Name = "StivaRakeMini",
-    Text = "□",
+    Text = "S",
     Font = FONT_BOLD,
-    TextSize = 14,
+    TextSize = 12,
     TextColor3 = C.text,
     BackgroundColor3 = C.bg,
     BackgroundTransparency = 0.1,
@@ -2015,6 +2840,7 @@ local function openUI(tabName)
         mini.Visible = false
         uiScale.Scale = baseScale * 0.9
         applyCursor(true)
+        hud.setMenuOpen(true)
         TweenService:Create(uiScale, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
             Scale = baseScale,
         }):Play()
@@ -2032,6 +2858,7 @@ local function closeUI()
     closeSerial = closeSerial + 1
     local serial = closeSerial
     applyCursor(false)
+    hud.setMenuOpen(false)
     TweenService:Create(uiScale, TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
         Scale = baseScale * 0.9,
     }):Play()
@@ -2064,12 +2891,28 @@ end
 genv.StivaRakeCloseUI = closeUI
 
 closeButton.MouseButton1Click:Connect(closeUI)
+
+closeLight.MouseButton1Click:Connect(closeUI)
+minLight.MouseButton1Click:Connect(closeUI)
+
+local zoomed = false
+local function toggleZoom()
+    zoomed = not zoomed
+    zoomButton.Text = zoomed and "-" or "+"
+    main.Position = UDim2.fromScale(0.5, 0.5)
+    TweenService:Create(main, TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+        Size = zoomed and UDim2.fromOffset(720, 500) or UDim2.fromOffset(BASE_W, BASE_H),
+    }):Play()
+end
+zoomLight.MouseButton1Click:Connect(toggleZoom)
+zoomButton.MouseButton1Click:Connect(toggleZoom)
+
 mini.MouseButton1Click:Connect(function()
     openUI()
 end)
 
 track(UserInputService.InputBegan:Connect(function(input)
-    if input.KeyCode == Enum.KeyCode.M and not UserInputService:GetFocusedTextBox() then
+    if input.KeyCode == Enum.KeyCode.RightShift and not UserInputService:GetFocusedTextBox() then
         requestToggle()
     end
 end))
@@ -2084,7 +2927,7 @@ pcall(function()
             requestToggle()
         end
         return Enum.ContextActionResult.Sink
-    end, false, 3000, Enum.KeyCode.M)
+    end, false, 3000, Enum.KeyCode.RightShift)
 end)
 
 track(RunService.RenderStepped:Connect(function()
@@ -2136,11 +2979,17 @@ track(UserInputService.InputChanged:Connect(function(input)
         and (input.UserInputType == Enum.UserInputType.MouseMovement
             or input.UserInputType == Enum.UserInputType.Touch) then
         local delta = input.Position - dragStart
+        local camera = Workspace.CurrentCamera
+        local viewport = camera and camera.ViewportSize or Vector2.new(1280, 720)
+        local limitX = math.max(0, (viewport.X - BASE_W * baseScale) / 2)
+        local limitY = math.max(0, (viewport.Y - BASE_H * baseScale) / 2)
+        local x = math.clamp(startPosition.X.Offset + delta.X, -limitX, limitX)
+        local y = math.clamp(startPosition.Y.Offset + delta.Y, -limitY, limitY)
         main.Position = UDim2.new(
             startPosition.X.Scale,
-            startPosition.X.Offset + delta.X,
+            x,
             startPosition.Y.Scale,
-            startPosition.Y.Offset + delta.Y
+            y
         )
     end
 end))
@@ -2232,6 +3081,18 @@ local function notify(title, message, color)
         ZIndex = 42,
     }, toast)
     corner(accent, 0)
+
+    local progress = new("Frame", {
+        Size = UDim2.new(1, 0, 0, 1),
+        Position = UDim2.new(0, 0, 1, -1),
+        BackgroundColor3 = color or C.good,
+        BackgroundTransparency = 0.4,
+        BorderSizePixel = 0,
+        ZIndex = 44,
+    }, toast)
+    TweenService:Create(progress, TweenInfo.new(4.5, Enum.EasingStyle.Linear), {
+        Size = UDim2.new(0, 0, 0, 1),
+    }):Play()
 
     local slide = new("Frame", {
         Size = UDim2.fromScale(1, 1),
@@ -2354,7 +3215,22 @@ end
 selectTab("Player", false)
 task.delay(0.35, function()
     if gui.Parent then
-        notify("LOADED", "Press M to open the menu", C.good)
+        notify("LOADED", "Build " .. STIVA_BUILD .. " - press RightShift to toggle", C.good)
+    end
+end)
+task.delay(1.05, function()
+    if not gui.Parent then
+        return
+    end
+    if adonisBypassState == "active" then
+        setHeaderStatus("SAFE", C.good)
+        notify("ADONIS BYPASS", "Anti-cheat reporting disabled", C.good)
+    elseif adonisBypassState == "failed" then
+        setHeaderStatus("RISK", C.bad)
+        notify("ADONIS BYPASS", "Bypass failed - rejoin", C.bad)
+    else
+        setHeaderStatus("CHECK", C.orange)
+        notify("ADONIS BYPASS", "Anti-cheat not detected", C.orange)
     end
 end)
 
@@ -3015,7 +3891,7 @@ function hud.hideTracer()
 end
 
 function hud.updateRake()
-    if not CONFIG.RakeTracker then
+    if not CONFIG.RakeTracker or hud.menuOpen then
         if hud.rake.frame.Visible then
             hud.rake.frame.Visible = false
             hud.layout()
@@ -3461,9 +4337,9 @@ end
 
 local function updateTrapESP()
     local keep = {}
-    local traps = getTraps()
 
     if CONFIG.EspTrap then
+        local traps = getTraps()
         for _, trap in ipairs(traps) do
             local part = trapPart(trap)
             if part then
@@ -4024,6 +4900,15 @@ local function getConnectionsOf(signal)
 end
 
 local function setConnectionEnabled(connection, enabled)
+    -- Madium exposes game connections as read-only userdata; the executor
+    -- function is the only path that actually toggles them.
+    local globalFn = rawget(getgenv(), "setconnectionenabled")
+        or rawget(getfenv(), "setconnectionenabled")
+    if type(globalFn) == "function" then
+        if pcall(globalFn, connection, enabled) then
+            return
+        end
+    end
     pcall(function()
         if connection.Enabled ~= enabled then
             connection.Enabled = enabled
@@ -4038,6 +4923,27 @@ local function setConnectionEnabled(connection, enabled)
             connection:Disable()
         end
     end)
+end
+
+-- Executors differ here: some return connection tables with `.Function`,
+-- others (Madium) hide game callbacks and only expose them through the
+-- dedicated executor function. Keep both paths.
+local function connectionCallback(connection)
+    local fn = rawget(getgenv(), "getconnectionfunction")
+        or rawget(getfenv(), "getconnectionfunction")
+    if type(fn) == "function" then
+        local ok, callback = pcall(fn, connection)
+        if ok and type(callback) == "function" then
+            return callback
+        end
+    end
+    local ok, callback = pcall(function()
+        return connection.Function
+    end)
+    if ok and type(callback) == "function" then
+        return callback
+    end
+    return nil
 end
 
 local function isTrapCallback(callback)
@@ -4073,7 +4979,7 @@ function antiTrap.struggle()
     antiTrap.nextStruggle = now + 0.06
     local found = false
     for _, connection in ipairs(getConnectionsOf(UserInputService.InputBegan)) do
-        local callback = connection.Function
+        local callback = connectionCallback(connection)
         if isTrapCallback(callback) then
             found = true
             pcall(callback, { KeyCode = Enum.KeyCode.Space }, false)
@@ -4086,7 +4992,7 @@ end
 -- reachable.
 local function forceTrapEscape()
     for _, connection in ipairs(getConnectionsOf(RunService.Heartbeat)) do
-        local callback = connection.Function
+        local callback = connectionCallback(connection)
         if isTrapCallback(callback) then
             for index = 1, 25 do
                 local ok, name, value = pcall(debug.getupvalue, callback, index)
@@ -4224,7 +5130,7 @@ local function bindAntiTrap(character, humanoid)
         if ok and signal then
             for _, connection in ipairs(getConnectionsOf(signal)) do
                 if not antiTrap.attributeConnections[connection]
-                    and not antiTrap.listenerFunctions[connection.Function] then
+                    and not antiTrap.listenerFunctions[connectionCallback(connection)] then
                     setConnectionEnabled(connection, false)
                     antiTrap.connections[connection] = true
                 end
@@ -4236,7 +5142,7 @@ local function bindAntiTrap(character, humanoid)
     -- trap hit in the same frame as the attribute update, that listener can
     -- still start the camera lock. Disable only the trap module's listener.
     for _, connection in ipairs(getConnectionsOf(humanoid.HealthChanged)) do
-        if isTrapCallback(connection.Function) then
+        if isTrapCallback(connectionCallback(connection)) then
             setConnectionEnabled(connection, false)
             antiTrap.connections[connection] = true
         end
@@ -4409,9 +5315,28 @@ local function findStamina()
         if child:IsA("ScreenGui") then
             local frame = child:FindFirstChild("Frame")
             local candidate = frame and frame:FindFirstChild("StaminaFrame")
-            if candidate and candidate:FindFirstChild("Bar") and candidate:FindFirstChild("Text") then
+            if candidate and candidate:FindFirstChild("Bar") then
                 stamina.frame = candidate
                 return candidate
+            end
+        end
+    end
+    -- Some updates move the stamina UI deeper or rename its parent. Fall back
+    -- to a recursive search, throttled so it never runs every frame.
+    if os.clock() < (stamina.nextDeepFind or 0) then
+        return nil
+    end
+    stamina.nextDeepFind = os.clock() + 1
+    local ok, descendants = pcall(function()
+        return PG:GetDescendants()
+    end)
+    if ok and descendants then
+        for _, descendant in ipairs(descendants) do
+            if descendant:IsA("Frame")
+                and descendant.Name == "StaminaFrame"
+                and descendant:FindFirstChild("Bar") then
+                stamina.frame = descendant
+                return descendant
             end
         end
     end
@@ -4437,7 +5362,7 @@ local function getStaminaState()
     end
 
     for _, connection in ipairs(getConnectionsOf(bindable.Event)) do
-        local callback = connection.Function
+        local callback = connectionCallback(connection)
         if type(callback) == "function" then
             for index = 1, 20 do
                 local ok, first, second = pcall(debug.getupvalue, callback, index)
@@ -4507,7 +5432,7 @@ local function disableStaminaConsumption(character)
     if bindable and bindable:IsA("BindableEvent") then
         for _, connection in ipairs(getConnectionsOf(bindable.Event)) do
             if not stamina.consumptionConnections[connection]
-                and isStaminaConsumer(connection.Function) then
+                and isStaminaConsumer(connectionCallback(connection)) then
                 setConnectionEnabled(connection, false)
                 stamina.consumptionConnections[connection] = true
             end
@@ -4833,7 +5758,8 @@ end))
 -- Stunstick Aura
 ----------------------------------------------------------------
 
-local stun = { busy = false, status = "STANDBY" }
+local stun = { busy = false, status = "STANDBY", nextAt = 0, sent = 0 }
+local rakeCaughtByTrapRef
 
 local function findStunTool()
     local character = LP.Character
@@ -4866,20 +5792,49 @@ local function findRake()
     end
 end
 
+local BODY_PART_RANK = {
+    HumanoidRootPart = 1,
+    Head = 2,
+    UpperTorso = 3,
+    Torso = 4,
+    LowerTorso = 5,
+    ["Left Upper Arm"] = 6,
+    ["Right Upper Arm"] = 6,
+    ["Left Arm"] = 7,
+    ["Right Arm"] = 7,
+    ["Left Lower Arm"] = 8,
+    ["Right Lower Arm"] = 8,
+    ["Left Upper Leg"] = 9,
+    ["Right Upper Leg"] = 9,
+    ["Left Leg"] = 10,
+    ["Right Leg"] = 10,
+    ["Left Lower Leg"] = 11,
+    ["Right Lower Leg"] = 11,
+}
+
 local function getRakeHitParts(rake, fromPosition)
     local list = {}
     if not (rake and fromPosition) then
         return list
     end
     for _, descendant in ipairs(rake:GetDescendants()) do
-        if descendant:IsA("BasePart") and descendant.Name ~= "AttackHitbox" then
+        if descendant:IsA("BasePart")
+            and descendant.Name ~= "AttackHitbox"
+            and descendant.Name ~= "HitPart"
+            and not descendant:FindFirstAncestorOfClass("Tool") then
             table.insert(list, {
                 part = descendant,
+                rank = BODY_PART_RANK[descendant.Name] or 50,
                 distance = (descendant.Position - fromPosition).Magnitude,
             })
         end
     end
+    -- Real body parts first so accessories and props never eat the limited
+    -- number of "H" reports the server accepts per swing.
     table.sort(list, function(a, b)
+        if a.rank ~= b.rank then
+            return a.rank < b.rank
+        end
         return a.distance < b.distance
     end)
     return list
@@ -4917,6 +5872,15 @@ local function updateStun()
     end
 
     if humanoid.Health <= 0 then
+        return
+    end
+
+    -- Instant Kill owns the StunStick while the Rake is trapped. Stop the
+    -- aura so the two "S"/"H" sequences never interleave on the same remote.
+    if CONFIG.InstantKillRake
+        and rakeCaughtByTrapRef
+        and rakeCaughtByTrapRef(rake, rakeHumanoid, rakeRoot) then
+        stun.status = "INSTANT KILL"
         return
     end
 
@@ -4969,60 +5933,42 @@ local function updateStun()
         return
     end
 
-    -- Mirror the hit flow manually without playing a swing animation:
-    -- "S" starts the swing server-side, "H" reports the Rake part. The busy
-    -- flag is released as soon as "H" is sent so the next swing starts with
-    -- no extra cooldown (spam-click speed).
+    -- Mirror the hit flow without a swing animation: "S" starts the swing
+    -- server-side, then every real body part is reported with "H" in the same
+    -- tick. The Heartbeat cadence is the only delay left.
     stun.busy = true
-    stun.status = "CAST"
-    pcall(function()
+    stun.status = "HIT"
+    local okSwing = pcall(function()
         event:FireServer("S")
     end)
+    if not okSwing then
+        stun.busy = false
+        stun.status = "EVENT ERROR"
+        return
+    end
 
     -- Do not consume stamina for aura hits. The normal tool drains 12 per
     -- swing, which at spam speed empties the bar in about a second and stops
     -- the aura completely.
-
-    task.delay(0.2, function()
-        if not CONFIG.StunstickAura or not CONFIG.StunstickAura_Auto then
-            stun.busy = false
-            return
-        end
-        if tool.Parent ~= LP.Character then
-            stun.busy = false
-            return
-        end
-
-        local ok, err = pcall(function()
-            local currentRake = findRake()
-            local currentRakeRoot = currentRake and currentRake:FindFirstChild("HumanoidRootPart")
-            local _, currentPlayerRoot = getRoot()
-            if not (currentRakeRoot and currentPlayerRoot) then
-                return
-            end
-
-            -- Send "H" for several body parts: the server only accepts the
-            -- ones inside its own hit validation window.
-            local parts = getRakeHitParts(currentRake, currentPlayerRoot.Position)
-            local sent = 0
-            for index = 1, math.min(#parts, 4) do
+    local ok, err = pcall(function()
+        local parts = getRakeHitParts(rake, root.Position)
+        local sent = 0
+        for index = 1, math.min(#parts, 6) do
+            local part = parts[index].part
+            if part and part.Parent then
                 pcall(function()
-                    event:FireServer("H", parts[index].part)
+                    event:FireServer("H", part)
                 end)
                 sent = sent + 1
             end
-            if sent > 0 then
-                stun.status = "HIT x" .. sent
-            end
-        end)
-
-        if not ok then
-            stun.status = "ERR " .. string.sub(tostring(err), 1, 48)
         end
-        task.delay(0.15, function()
-            stun.busy = false
-        end)
+        stun.sent = stun.sent + sent
+        stun.status = sent > 0 and ("HIT x" .. sent) or "NO HIT PART"
     end)
+    if not ok then
+        stun.status = "ERR " .. string.sub(tostring(err), 1, 48)
+    end
+    stun.busy = false
 end
 
 ----------------------------------------------------------------
@@ -5030,74 +5976,184 @@ end
 ----------------------------------------------------------------
 
 stun.instantKillNext = 0
+stun.instantKillBusy = false
+stun.instantKillWarned = false
+stun.instantKillStatus = "STANDBY"
+
+-- The trap server can catch the Rake without putting iTRPED on its Humanoid.
+-- A real catch is visible on the trap model itself: Activated = true and
+-- HitChar = the caught character's model name. Check both paths, plus TrapPos.
+local function rakeCaughtByTrap(rake, rakeHumanoid, rakeRoot)
+    if not (rake and rakeHumanoid and rakeRoot) then
+        return false
+    end
+
+    local releaseOk, releasing = pcall(function()
+        return rakeHumanoid:GetAttribute("TrapRelease")
+    end)
+    if releaseOk and releasing == true then
+        return false
+    end
+
+    for _, attribute in ipairs({ "iTRPED", "iTRPED3", "TrapPos" }) do
+        local ok, value = pcall(function()
+            return rakeHumanoid:GetAttribute(attribute)
+        end)
+        if ok and value ~= nil and value ~= false then
+            return true
+        end
+    end
+
+    for _, trap in ipairs(getTraps()) do
+        local ok, activated = pcall(function()
+            return trap:GetAttribute("Activated")
+        end)
+        if ok and activated == true then
+            local hitChar = trap:GetAttribute("HitChar")
+            if hitChar == rake.Name or hitChar == rakeHumanoid.Name or hitChar == rakeRoot.Name then
+                local part = trapPart(trap)
+                if part and (part.Position - rakeRoot.Position).Magnitude <= 12 then
+                    return true
+                end
+            end
+        end
+    end
+
+    return false
+end
+
+rakeCaughtByTrapRef = rakeCaughtByTrap
+
+local function ensureStunTool()
+    local tool = findStunTool()
+    if not tool then
+        return nil
+    end
+    local character = LP.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not (character and humanoid and humanoid.Health > 0) then
+        return nil
+    end
+    if tool.Parent ~= character then
+        -- Suppress the tool's own EquipAnim/GUI while it is auto-equipped.
+        local scripts = {}
+        for _, child in ipairs(tool:GetDescendants()) do
+            if child:IsA("LocalScript") and not child.Disabled then
+                child.Disabled = true
+                table.insert(scripts, child)
+            end
+        end
+        local ok = pcall(function()
+            humanoid:EquipTool(tool)
+        end)
+        task.wait(0.12)
+        for _, script in ipairs(scripts) do
+            pcall(function()
+                script.Disabled = false
+            end)
+        end
+        if not ok then
+            return nil
+        end
+        tool = findStunTool()
+        if not tool or tool.Parent ~= character then
+            return nil
+        end
+    end
+    return tool
+end
+
+local function instantKillStrike(rake, rakeRoot, rakeHumanoid)
+    if not rakeCaughtByTrap(rake, rakeHumanoid, rakeRoot) then
+        return "RELEASED"
+    end
+
+    local tool = ensureStunTool()
+    if not tool then
+        return "NO STUNSTICK"
+    end
+    local event = tool:FindFirstChild("Event")
+    if not event or not event:IsA("RemoteEvent") then
+        return "EVENT MISSING"
+    end
+
+    local stationPower = ReplicatedStorage:FindFirstChild("StationPower")
+    if stationPower and stationPower:IsA("BoolValue") and not stationPower.Value then
+        return "NO POWER"
+    end
+    if tool:GetAttribute("Malfunc") then
+        return "MALFUNCTION"
+    end
+
+    local _, playerRoot = getRoot()
+    if not playerRoot then
+        return "NO CHARACTER"
+    end
+    if rakeHumanoid.Health <= 0 then
+        return "DEAD"
+    end
+
+    -- Use the StunStick's own server-validated damage remote. This mirrors
+    -- the aura flow: "S" starts a swing server-side, "H" reports body parts.
+    -- Activate is never called, so there is no swing animation or hitbox.
+    pcall(function()
+        event:FireServer("S")
+    end)
+    task.wait(0.14)
+    if not rakeCaughtByTrap(rake, rakeHumanoid, rakeRoot) then
+        return "RELEASED"
+    end
+
+    local parts = getRakeHitParts(rake, playerRoot.Position)
+    local sent = 0
+    for index = 1, math.min(#parts, 8) do
+        local part = parts[index].part
+        if part and part.Parent then
+            pcall(function()
+                event:FireServer("H", part)
+            end)
+            sent = sent + 1
+        end
+    end
+    return sent > 0 and ("STRIKE x" .. sent) or "NO HIT PART"
+end
 
 local function updateInstantKillRake()
-    if not CONFIG.InstantKillRake or os.clock() < stun.instantKillNext then
+    if not CONFIG.InstantKillRake then
+        stun.instantKillWarned = false
         return
     end
     local rake = findRake()
     if not rake then
+        stun.instantKillWarned = false
         return
     end
     local rakeRoot = rake:FindFirstChild("HumanoidRootPart")
     local rakeHumanoid = rake:FindFirstChildOfClass("Humanoid")
     if not (rakeRoot and rakeHumanoid) or rakeHumanoid.Health <= 0 then
+        stun.instantKillWarned = false
         return
     end
 
-    -- Trap only: the Rake must actually be caught by a trap.
-    local trapped = false
-    for _, attribute in ipairs({ "iTRPED", "iTRPED3" }) do
-        local ok, value = pcall(function()
-            return rakeHumanoid:GetAttribute(attribute)
-        end)
-        if ok and value == true then
-            trapped = true
-            break
-        end
-    end
-    if not trapped then
+    -- Trap only: never from a Stunstick hit, equipping, or manual input.
+    if not rakeCaughtByTrap(rake, rakeHumanoid, rakeRoot) then
+        stun.instantKillWarned = false
         return
     end
 
-    -- Find the trap holding the Rake.
-    local trapHitbox
-    local bestDistance = math.huge
-    for _, trap in ipairs(getTraps()) do
-        local part = trapPart(trap)
-        if part then
-            local distance = (part.Position - rakeRoot.Position).Magnitude
-            if distance < bestDistance then
-                bestDistance = distance
-                trapHitbox = part
-            end
-        end
-    end
-    if not trapHitbox then
+    if stun.busy or stun.instantKillBusy or os.clock() < stun.instantKillNext then
         return
     end
 
-    stun.instantKillNext = os.clock() + 0.2
-
-    -- Push the Rake into the trap hitbox. Touch interests are processed by
-    -- the server, so the game's own trap code sees the contact for real and
-    -- applies its damage to the Rake.
-    local fireTouch = rawget(getgenv(), "firetouchinterest")
-    if type(fireTouch) ~= "function" then
-        fireTouch = rawget(getfenv(), "firetouchinterest")
-    end
-    if type(fireTouch) ~= "function" then
-        return
-    end
-
-    local parts = getRakeHitParts(rake, trapHitbox.Position)
+    stun.instantKillBusy = true
+    stun.instantKillNext = os.clock() + 0.32
     task.spawn(function()
-        for index = 1, math.min(#parts, 3) do
-            local rakePart = parts[index].part
-            pcall(fireTouch, rakePart, trapHitbox, 0)
-            task.wait()
-            pcall(fireTouch, rakePart, trapHitbox, 1)
+        local ok, result = pcall(instantKillStrike, rake, rakeRoot, rakeHumanoid)
+        stun.instantKillStatus = ok and result or ("ERR " .. tostring(result))
+        if not ok then
+            stun.instantKillNext = os.clock() + 0.5
         end
+        stun.instantKillBusy = false
     end)
 end
 
@@ -5115,7 +6171,6 @@ local function applyFullbright()
             Ambient = current.Ambient,
             OutdoorAmbient = current.OutdoorAmbient,
             GlobalShadows = current.GlobalShadows,
-            ClockTime = current.ClockTime,
             ExposureCompensation = current.ExposureCompensation,
             Effects = {},
         }
@@ -5125,7 +6180,6 @@ local function applyFullbright()
     current.Ambient = Color3.fromRGB(200, 200, 200)
     current.OutdoorAmbient = Color3.fromRGB(200, 200, 200)
     current.GlobalShadows = false
-    current.ClockTime = 12
     current.ExposureCompensation = 0.5
 
     for _, child in ipairs(current:GetChildren()) do
@@ -5147,7 +6201,6 @@ local function restoreFullbright()
     current.Ambient = light.fullbright.Ambient
     current.OutdoorAmbient = light.fullbright.OutdoorAmbient
     current.GlobalShadows = light.fullbright.GlobalShadows
-    current.ClockTime = light.fullbright.ClockTime
     current.ExposureCompensation = light.fullbright.ExposureCompensation
     for effect, enabled in pairs(light.fullbright.Effects) do
         if effect and effect.Parent then
@@ -5240,6 +6293,9 @@ end)
 
 local function updateStatus()
     local tool, equipped = findStunTool()
+    local ikSuffix = CONFIG.InstantKillRake
+        and ("  •  IK: " .. tostring(stun.instantKillStatus))
+        or ""
     if tool then
         local place = equipped and "EQUIPPED" or "IN BACKPACK"
         local auraText
@@ -5250,11 +6306,29 @@ local function updateStatus()
         else
             auraText = "UNLIMITED  •  " .. stun.status
         end
-        exploitStatus.Text = "StunStick: " .. place .. "  •  Aura: " .. auraText
+        exploitStatus.Text = "StunStick: " .. place .. "  •  Aura: " .. auraText .. ikSuffix
         exploitStatus.TextColor3 = equipped and C.good or C.accentDark
     else
-        exploitStatus.Text = "StunStick: NOT IN INVENTORY"
+        exploitStatus.Text = "StunStick: NOT IN INVENTORY" .. ikSuffix
         exploitStatus.TextColor3 = C.accentDark
+    end
+
+    if auraUi.status then
+        local auraLabel
+        local auraColor = C.subtext
+        if not CONFIG.StunstickAura then
+            auraLabel = "OFF"
+        elseif not CONFIG.StunstickAura_Auto then
+            auraLabel = "AUTO OFF"
+        else
+            auraLabel = stun.status
+            if stun.sent > 0 then
+                auraLabel = auraLabel .. "  •  " .. stun.sent .. " sent"
+            end
+            auraColor = C.text
+        end
+        auraUi.status.Text = auraLabel
+        auraUi.status.TextColor3 = auraColor
     end
 
     if CONFIG.AntiTrap then
@@ -5294,7 +6368,10 @@ antiTrap.renderConnection = RunService.RenderStepped:Connect(updateAntiTrap)
 local connection = RunService.Heartbeat:Connect(function(delta)
     updateStamina()
     updateMovementCheats()
-    updateInstantKillRake()
+    local okInstantKill, errInstantKill = pcall(updateInstantKillRake)
+    if not okInstantKill then
+        stun.instantKillStatus = "ERR " .. tostring(errInstantKill)
+    end
     pcall(hud.updatePower)
     local okDay, errDay = pcall(hud.updateDay)
     if not okDay then
@@ -5408,6 +6485,26 @@ local function nearestScrapPart(root, skip)
     return best
 end
 
+local function getFireTouch()
+    local fireTouch = rawget(_G, "firetouchinterest")
+    if type(fireTouch) ~= "function" then
+        local okEnv, env = pcall(getgenv)
+        if okEnv and type(env) == "table" then
+            fireTouch = rawget(env, "firetouchinterest")
+        end
+    end
+    if type(fireTouch) ~= "function" then
+        local okFenv, fenv = pcall(getfenv)
+        if okFenv and type(fenv) == "table" then
+            fireTouch = rawget(fenv, "firetouchinterest")
+        end
+    end
+    return fireTouch
+end
+
+-- Scrap and flare collection both move the character, so they take turns.
+local collectState = { teleporting = false }
+
 local autoCollectRunning = false
 local function autoCollectScrap()
     if autoCollectRunning then
@@ -5424,19 +6521,7 @@ local function autoCollectScrap()
         local collected = 0
         local skipped = {}
 
-        local fireTouch = rawget(_G, "firetouchinterest")
-        if type(fireTouch) ~= "function" then
-            local okEnv, env = pcall(getgenv)
-            if okEnv and type(env) == "table" then
-                fireTouch = rawget(env, "firetouchinterest")
-            end
-        end
-        if type(fireTouch) ~= "function" then
-            local okFenv, fenv = pcall(getfenv)
-            if okFenv and type(fenv) == "table" then
-                fireTouch = rawget(fenv, "firetouchinterest")
-            end
-        end
+        local fireTouch = getFireTouch()
 
         while CONFIG.AutoCollectScrap and os.clock() - startTime < duration do
             local character, root = getRoot()
@@ -5450,8 +6535,12 @@ local function autoCollectScrap()
             if not scrapPart then
                 task.wait(0.25)
             else
+                while collectState.teleporting and CONFIG.AutoCollectScrap do
+                    task.wait(0.1)
+                end
                 -- Another player may take the scrap between the scan and the
                 -- teleport, so keep one bad scrap from ending the whole run.
+                collectState.teleporting = true
                 local okScrap = pcall(function()
                     local scrapModel = scrapPart:FindFirstAncestorOfClass("Model")
                     local beforePoints = getScrapPoints()
@@ -5506,6 +6595,7 @@ local function autoCollectScrap()
                         root.CFrame = originalCFrame
                     end
                 end)
+                collectState.teleporting = false
                 if not okScrap then
                     skipped[scrapPart] = true
                     if originalCFrame and root and root.Parent then
@@ -5536,6 +6626,7 @@ local function autoCollectScrap()
 
     autoCollectRunning = false
     if not ok then
+        collectState.teleporting = false
         -- Never leave the character stranded on a scrap after an error.
         local _, root = getRoot()
         if originalCFrame and root and root.Parent then
@@ -5554,6 +6645,407 @@ local function autoCollectScrap()
     end
 end
 
+-- Auto Collect Flare Gun: when a flare gun spawns in the map, teleport to it,
+-- wait for the pickup, then return to the original position.
+local flareCollectRunning = false
+local flareAttempts = {}
+
+local function isPickupCandidate(instance, part)
+    if instance:IsA("Tool") then
+        return true
+    end
+    if part and part:FindFirstChildOfClass("TouchTransmitter") then
+        return true
+    end
+    for _, descendant in ipairs(instance:GetDescendants()) do
+        if descendant:IsA("TouchTransmitter") or descendant:IsA("ProximityPrompt") then
+            return true
+        end
+    end
+    return false
+end
+
+local function findWorldFlareGun()
+    for _, instance in ipairs(collectFlareTools()) do
+        local tool = instance:IsA("Tool") and instance or nil
+        local part
+        if tool then
+            part = tool:FindFirstChild("Handle") or tool:FindFirstChildWhichIsA("BasePart", true)
+        else
+            part = instance:IsA("BasePart") and instance
+                or instance:FindFirstChildWhichIsA("BasePart", true)
+        end
+        if part and part.Parent then
+            local held = tool ~= nil and isHeldByPlayer(tool)
+            if not held and isPickupCandidate(instance, part) then
+                local last = flareAttempts[instance]
+                if not last or os.clock() - last >= 20 then
+                    return instance, part
+                end
+            end
+        end
+    end
+end
+
+local function autoCollectFlare()
+    if flareCollectRunning or collectState.teleporting then
+        return
+    end
+    local character, root, humanoid = getRoot()
+    if not (character and root and humanoid and humanoid.Health > 0) then
+        return
+    end
+    local target, part = findWorldFlareGun()
+    if not (target and part) then
+        return
+    end
+
+    flareCollectRunning = true
+    collectState.teleporting = true
+    local originalCFrame = root.CFrame
+    local picked = false
+    local ok, err = pcall(function()
+        local fireTouch = getFireTouch()
+        local backpack = LP:FindFirstChildOfClass("Backpack")
+        root.CFrame = CFrame.new(part.Position + Vector3.new(0, 1, 0))
+        local start = os.clock()
+        while os.clock() - start < 4 and CONFIG.AutoCollectFlare do
+            task.wait(0.1)
+            local _, currentRoot, currentHumanoid = getRoot()
+            if not currentRoot or (currentHumanoid and currentHumanoid.Health <= 0) then
+                break
+            end
+            if type(fireTouch) == "function" then
+                for _, p in ipairs(character:GetDescendants()) do
+                    if p:IsA("BasePart") then
+                        pcall(fireTouch, p, part, 0)
+                    end
+                end
+            end
+            local prompt = target:FindFirstChildWhichIsA("ProximityPrompt", true)
+            if prompt then
+                local firePrompt = rawget(getgenv(), "fireproximityprompt")
+                    or rawget(getfenv(), "fireproximityprompt")
+                if type(firePrompt) == "function" then
+                    pcall(firePrompt, prompt)
+                else
+                    pcall(function()
+                        prompt.HoldDuration = 0
+                        prompt:InputHoldBegin()
+                        prompt:InputHoldEnd()
+                    end)
+                end
+            end
+            if target:IsA("Tool") then
+                if target.Parent == backpack
+                    or target.Parent == LP.Character
+                    or target.Parent == nil then
+                    picked = true
+                    break
+                end
+            elseif not target:IsDescendantOf(Workspace) then
+                picked = true
+                break
+            end
+            if not part.Parent then
+                picked = true
+                break
+            end
+        end
+        if type(fireTouch) == "function" then
+            for _, p in ipairs(character:GetDescendants()) do
+                if p:IsA("BasePart") then
+                    pcall(fireTouch, p, part, 1)
+                end
+            end
+        end
+    end)
+
+    local _, currentRoot = getRoot()
+    if currentRoot and currentRoot.Parent then
+        pcall(function()
+            currentRoot.CFrame = originalCFrame
+        end)
+    end
+    collectState.teleporting = false
+    flareCollectRunning = false
+
+    if picked then
+        notify("FLARE GUN", "Flare gun collected", C.good)
+    else
+        flareAttempts[target] = os.clock()
+        if not ok then
+            notify("FLARE GUN", "Collect failed: " .. tostring(err), C.bad)
+        end
+    end
+end
+
+-- Instant Open Supplybox: the crate's own opening flow stays in charge, we
+-- just keep its bar full and trigger its prompts / click detectors / item
+-- touches immediately instead of waiting for the hold animation.
+local instantSupply = { nextBar = 0, nextTouch = 0, nextForce = 0, promptAt = {}, clickAt = {}, buttonAt = {}, done = {} }
+
+local function instantFirePrompt(prompt, now)
+    if not (prompt and prompt.Parent) then
+        return
+    end
+    local _, root = getRoot()
+    local parent = prompt.Parent
+    if root and parent and parent:IsA("BasePart") then
+        local maxDist = tonumber(prompt.MaxActivationDistance) or 10
+        if (parent.Position - root.Position).Magnitude > maxDist then
+            return
+        end
+    end
+    if now < (instantSupply.promptAt[prompt] or 0) then
+        return
+    end
+    instantSupply.promptAt[prompt] = now + 0.6
+    pcall(function()
+        prompt.HoldDuration = 0
+    end)
+    local fire = rawget(getgenv(), "fireproximityprompt")
+        or rawget(getfenv(), "fireproximityprompt")
+    if type(fire) == "function" then
+        pcall(fire, prompt, 0)
+    else
+        pcall(function()
+            prompt:InputHoldBegin()
+            prompt:InputHoldEnd()
+        end)
+    end
+end
+
+local function instantFireClick(detector, now)
+    if not (detector and detector.Parent) then
+        return
+    end
+    if now < (instantSupply.clickAt[detector] or 0) then
+        return
+    end
+    instantSupply.clickAt[detector] = now + 0.6
+    local fire = rawget(getgenv(), "fireclickdetector")
+        or rawget(getfenv(), "fireclickdetector")
+    if type(fire) == "function" then
+        pcall(fire, detector)
+    end
+end
+
+local function revealSupplyGui(instance)
+    pcall(function()
+        if instance:IsA("ScreenGui") then
+            instance.Enabled = true
+        elseif instance:IsA("GuiObject") then
+            instance.Visible = true
+        end
+        if instance:IsA("GuiButton") then
+            instance.Active = true
+            instance.Selectable = true
+        end
+    end)
+end
+
+local function isSupplyItemButton(button, itemNames)
+    local text = string.lower(button.Name)
+    if button.Parent then
+        text = text .. " " .. string.lower(button.Parent.Name)
+    end
+    if button:IsA("TextButton") and type(button.Text) == "string" then
+        text = text .. " " .. string.lower(button.Text)
+    end
+    for _, word in ipairs({ "close", "cancel", "exit", "sell", "drop" }) do
+        if string.find(text, word, 1, true) then
+            return false
+        end
+    end
+    for _, word in ipairs({ "take", "claim", "loot", "collect", "open", "get", "item" }) do
+        if string.find(text, word, 1, true) then
+            return true
+        end
+    end
+    for _, name in ipairs(itemNames) do
+        if string.find(text, string.lower(name), 1, true) then
+            return true
+        end
+    end
+    return false
+end
+
+local function forceSupplyVisuals(crate, itemNames, now)
+    local inside = crate:FindFirstChild("InsideParts", true)
+    if inside then
+        for _, descendant in ipairs(inside:GetDescendants()) do
+            if descendant:IsA("BasePart") then
+                pcall(function()
+                    descendant.Transparency = 0
+                    descendant.CanTouch = true
+                    descendant.CanQuery = true
+                end)
+            end
+        end
+    end
+    for _, descendant in ipairs(crate:GetDescendants()) do
+        if descendant:IsA("GuiObject") or descendant:IsA("ScreenGui") then
+            revealSupplyGui(descendant)
+        end
+    end
+
+    for _, child in ipairs(PG:GetChildren()) do
+        local lower = string.lower(child.Name)
+        if string.find(lower, "supply", 1, true)
+            or string.find(lower, "crate", 1, true)
+            or string.find(lower, "box", 1, true) then
+            revealSupplyGui(child)
+            for _, descendant in ipairs(child:GetDescendants()) do
+                if descendant:IsA("GuiObject") or descendant:IsA("ScreenGui") then
+                    revealSupplyGui(descendant)
+                end
+                if descendant:IsA("GuiButton")
+                    and isSupplyItemButton(descendant, itemNames)
+                    and now >= (instantSupply.buttonAt[descendant] or 0) then
+                    instantSupply.buttonAt[descendant] = now + 0.6
+                    for _, conn in ipairs(getConnectionsOf(descendant.MouseButton1Click)) do
+                        local callback = connectionCallback(conn)
+                        if callback then
+                            pcall(callback)
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+local function findSupplyShowFn()
+    local ok, list = pcall(getgc, true)
+    if not ok or type(list) ~= "table" then
+        return nil
+    end
+    for _, obj in ipairs(list) do
+        if type(obj) == "function" then
+            local okSource, source = pcall(debug.info, obj, "s")
+            local okLine, line = pcall(debug.info, obj, "l")
+            if okSource and okLine and source == "C_H.I_H.SupplyDrop" and line == 159 then
+                return obj
+            end
+        end
+    end
+end
+
+local function instantOpenSupply()
+    if not CONFIG.InstantOpenSupply then
+        return
+    end
+    local character, root = getRoot()
+    if not (character and root) then
+        return
+    end
+    refreshSupplyCache()
+    local now = os.clock()
+    local updateBar = now >= instantSupply.nextBar
+    if updateBar then
+        instantSupply.nextBar = now + 0.1
+    end
+    local touchNow = now >= instantSupply.nextTouch
+    if touchNow then
+        instantSupply.nextTouch = now + 0.25
+    end
+    local fireTouch = getFireTouch()
+    local touchParts
+    if touchNow and type(fireTouch) == "function" then
+        touchParts = {}
+        for _, p in ipairs(character:GetDescendants()) do
+            if p:IsA("BasePart") then
+                table.insert(touchParts, p)
+            end
+        end
+    end
+
+    for _, data in ipairs(espState.supplyCache) do
+        local crate = data.model
+        local part = data.part
+        if crate.Parent and part.Parent
+            and (part.Position - root.Position).Magnitude <= 22 then
+            local box = crate.Name == "Box" and crate or crate:FindFirstChild("Box", true)
+            box = box or crate
+
+            if updateBar then
+                local bar = findSupplyBar(box)
+                if bar then
+                    bar.Size = UDim2.new(1, 0, bar.Size.Y.Scale, bar.Size.Y.Offset)
+                end
+            end
+
+            -- The crate's own open flow uses UnlockValue: when it reaches
+            -- MaxValue the item GUI is revealed. Trigger the prompt first so
+            -- the server sees the normal "Open true", then finish the bar.
+            if not instantSupply.done[box] then
+                local unlock = box:FindFirstChild("UnlockValue", true)
+                if unlock and unlock:IsA("NumberValue") then
+                    instantSupply.done[box] = true
+                    local prompt = box:FindFirstChildWhichIsA("ProximityPrompt", true)
+                    if prompt then
+                        instantSupply.promptAt[prompt] = nil
+                        instantFirePrompt(prompt, now)
+                    end
+                    task.delay(0.12, function()
+                        if unlock.Parent and unlock.Value < unlock.MaxValue then
+                            pcall(function()
+                                unlock.Value = unlock.MaxValue
+                            end)
+                        end
+                        local playerGui = LP:FindFirstChild("PlayerGui")
+                        local nearEnough = (part.Position - root.Position).Magnitude <= 6
+                        if nearEnough and playerGui
+                            and not playerGui:FindFirstChild("SupplyDropGUI", true) then
+                            instantSupply.showFn = instantSupply.showFn or findSupplyShowFn()
+                            if instantSupply.showFn then
+                                pcall(instantSupply.showFn, box, true, prompt)
+                            end
+                        end
+                    end)
+                end
+            end
+
+            if now >= instantSupply.nextForce then
+                instantSupply.nextForce = now + 0.25
+                forceSupplyVisuals(box, data.tools, now)
+            end
+
+            for _, descendant in ipairs(box:GetDescendants()) do
+                if descendant:IsA("ClickDetector") then
+                    instantFireClick(descendant, now)
+                elseif touchParts and descendant:IsA("BasePart") then
+                    for _, p in ipairs(touchParts) do
+                        pcall(fireTouch, p, descendant, 0)
+                    end
+                end
+            end
+        end
+    end
+
+    for prompt in pairs(instantSupply.promptAt) do
+        if not prompt.Parent then
+            instantSupply.promptAt[prompt] = nil
+        end
+    end
+    for detector in pairs(instantSupply.clickAt) do
+        if not detector.Parent then
+            instantSupply.clickAt[detector] = nil
+        end
+    end
+    for button in pairs(instantSupply.buttonAt) do
+        if not button.Parent then
+            instantSupply.buttonAt[button] = nil
+        end
+    end
+    for box in pairs(instantSupply.done) do
+        if not box.Parent then
+            instantSupply.done[box] = nil
+        end
+    end
+end
+
 -- Activation watch: lives after autoCollectScrap() so this closure captures
 -- the real local function instead of a nil global. The thread is stored in
 -- genv so a reload cancels the previous watcher instead of stacking loops.
@@ -5566,15 +7058,43 @@ genv.StivaRakeAutoCollectThread = task.spawn(function()
     end
 end)
 
+genv.StivaRakeFlareThread = task.spawn(function()
+    while true do
+        task.wait(0.5)
+        if CONFIG.AutoCollectFlare then
+            autoCollectFlare()
+        end
+    end
+end)
+
+genv.StivaRakeInstantSupplyThread = task.spawn(function()
+    while true do
+        task.wait(0.1)
+        if CONFIG.InstantOpenSupply then
+            pcall(instantOpenSupply)
+        end
+    end
+end)
+
 ------------------------------------------------------------
 -- Unload
 ----------------------------------------------------------------
 
 local function unload()
     CONFIG.AutoCollectScrap = false
+    CONFIG.AutoCollectFlare = false
+    CONFIG.InstantOpenSupply = false
     if type(genv.StivaRakeAutoCollectThread) == "thread" then
         pcall(task.cancel, genv.StivaRakeAutoCollectThread)
         genv.StivaRakeAutoCollectThread = nil
+    end
+    if type(genv.StivaRakeFlareThread) == "thread" then
+        pcall(task.cancel, genv.StivaRakeFlareThread)
+        genv.StivaRakeFlareThread = nil
+    end
+    if type(genv.StivaRakeInstantSupplyThread) == "thread" then
+        pcall(task.cancel, genv.StivaRakeInstantSupplyThread)
+        genv.StivaRakeInstantSupplyThread = nil
     end
     if connection then
         connection:Disconnect()
@@ -5632,5 +7152,8 @@ genv.StivaRakeLoaded = true
 
 refreshAll()
 updateStatus()
+
+-- Open immediately so a reload visibly proves the script is running.
+pcall(openUI)
 
 
